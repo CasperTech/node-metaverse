@@ -307,8 +307,12 @@ export class Agent
      * restores some attachments by itself, and they arrive after login, so this waits
      * until the avatar's attachments have stopped changing for a few seconds before
      * comparing. The missing ones are added at their own attachment points
-     * (AttachmentPt 0x80 | 0: add, the item's last point), in one compound
-     * RezMultipleAttachmentsFromInv.
+     * (AttachmentPt 0x80 | 0: add, the item's last point) one at a time, as the
+     * viewer's LLAttachmentsMgr does (max_objects_per_request = 1 per idle loop, each
+     * request its own RezMultipleAttachmentsFromInv with its own CompoundMsgID; its
+     * comment: requesting many attachments at once causes frequent server-side
+     * failures). Names and descriptions are cut to the inventory's limits so a packet
+     * stays small (the circuit doesn't split packets).
      */
     public async completeOutfit(): Promise<void>
     {
@@ -377,24 +381,38 @@ export class Agent
         }
         if (missing.length === 0)
         {
+            console.log('Outfit complete: nothing to attach');
             return;
         }
+        console.log('Completing the outfit: attaching ' + missing.length + ' item(s): ' + missing.map((m) => m.item.name).join(', '));
 
-        const compoundID = UUID.random();
-        const perMessage = 20;
-        for (let first = 0; first < missing.length; first += perMessage)
+        // Inventory names are at most 63 bytes and descriptions 127; cut at a character boundary.
+        const field = (text: string, maxBytes: number): Buffer =>
         {
+            let t = text;
+            while (Buffer.byteLength(t, 'utf8') > maxBytes)
+            {
+                t = t.slice(0, -1);
+            }
+            return Utils.StringToBuffer(t);
+        };
+        for (const one of missing)
+        {
+            if (!stillHere())
+            {
+                return;
+            }
             const msg = new RezMultipleAttachmentsFromInvMessage();
             msg.AgentData = {
                 AgentID: this.agentID,
                 SessionID: circuit.sessionID
             };
             msg.HeaderData = {
-                CompoundMsgID: compoundID,
-                TotalObjects: missing.length,
+                CompoundMsgID: UUID.random(),
+                TotalObjects: 1,
                 FirstDetachAll: false
             };
-            msg.ObjectData = missing.slice(first, first + perMessage).map(({ itemID, item }) => ({
+            msg.ObjectData = [one].map(({ itemID, item }) => ({
                 ItemID: itemID,
                 OwnerID: this.agentID,
                 AttachmentPt: 0x80 | AttachmentPoint.Default,
@@ -402,10 +420,11 @@ export class Agent
                 GroupMask: item.permissions.groupMask,
                 EveryoneMask: item.permissions.everyoneMask,
                 NextOwnerMask: item.permissions.nextOwnerMask,
-                Name: Utils.StringToBuffer(item.name),
-                Description: Utils.StringToBuffer(item.description)
+                Name: field(item.name, 63),
+                Description: field(item.description, 127)
             }));
             circuit.sendMessage(msg, PacketFlags.Reliable);
+            await sleep(100);
         }
     }
 
