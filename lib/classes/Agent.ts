@@ -13,7 +13,8 @@ import { AgentState } from '../enums/AgentState';
 import { BuiltInAnimations } from '../enums/BuiltInAnimations';
 import { AgentWearablesRequestMessage } from './messages/AgentWearablesRequest';
 import type { AgentWearablesUpdateMessage } from './messages/AgentWearablesUpdate';
-import { RezSingleAttachmentFromInvMessage } from './messages/RezSingleAttachmentFromInv';
+import { RezMultipleAttachmentsFromInvMessage } from './messages/RezMultipleAttachmentsFromInv';
+import { InventoryType } from '../enums/InventoryType';
 import { AttachmentPoint } from '../enums/AttachmentPoint';
 import { Utils } from './Utils';
 import type { ClientEvents } from './ClientEvents';
@@ -276,46 +277,13 @@ export class Agent
         }
 
 
-        const currentOutfitFolder = await this.getWearables();
-        const wornObjects = this.currentRegion.objects.getObjectsByParent(this.localID);
-        for (const item of currentOutfitFolder.items)
+        // Wear the Current Outfit Folder's attachments the simulator didn't restore, in the
+        // background: the avatar's attachments are still arriving at this point.
+        this.completeOutfit().catch((e: unknown) =>
         {
-            if (item.type === AssetType.Notecard)
-            {
-                let found = false;
-                for (const obj of wornObjects)
-                {
-                    if (obj.hasNameValueEntry('AttachItemID'))
-                    {
-                        if (item.itemID.toString() === obj.getNameValueEntry('AttachItemID'))
-                        {
-                            found = true;
-                        }
-                    }
-                }
-
-                if (!found)
-                {
-                    const rsafi = new RezSingleAttachmentFromInvMessage();
-                    rsafi.AgentData = {
-                        AgentID: this.agentID,
-                        SessionID: circuit.sessionID
-                    };
-                    rsafi.ObjectData = {
-                        ItemID: new UUID(item.itemID.toString()),
-                        OwnerID: this.agentID,
-                        AttachmentPt: 0x80 | AttachmentPoint.Default,
-                        ItemFlags: item.flags,
-                        GroupMask: item.permissions.groupMask,
-                        EveryoneMask: item.permissions.everyoneMask,
-                        NextOwnerMask: item.permissions.nextOwnerMask,
-                        Name: Utils.StringToBuffer(item.name),
-                        Description: Utils.StringToBuffer(item.description)
-                    };
-                    circuit.sendMessage(rsafi, PacketFlags.Reliable);
-                }
-            }
-        }
+            console.error('Unable to complete the outfit');
+            console.error(e);
+        });
         this.appearanceComplete = true;
         this.appearanceCompleteEvent.next();
     }
@@ -328,6 +296,117 @@ export class Agent
     public clearControlFlag(flag: ControlFlags): void
     {
         this.controlFlags = this.controlFlags & ~flag;
+    }
+
+    /**
+     * Wear the Current Outfit Folder's attachments that aren't attached yet, as the
+     * viewer does at login (LLAppearanceMgr / LLAgentWearables::userAttachMultipleAttachments).
+     *
+     * The folder holds links: an attachment's link points (assetID) at the object's
+     * inventory item, which is what a worn object's AttachItemID names. The simulator
+     * restores some attachments by itself, and they arrive after login, so this waits
+     * until the avatar's attachments have stopped changing for a few seconds before
+     * comparing. The missing ones are added at their own attachment points
+     * (AttachmentPt 0x80 | 0: add, the item's last point), in one compound
+     * RezMultipleAttachmentsFromInv.
+     */
+    public async completeOutfit(): Promise<void>
+    {
+        const region = this.currentRegion;
+        const circuit = region.circuit;
+        const sleep = async(ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
+        const stillHere = (): boolean => this.currentRegion === region && this.currentRegion.circuit === circuit;
+
+        // Our avatar's local ID arrives with its first object update.
+        for (let i = 0; i < 60 && this.localID === 0; i++)
+        {
+            await sleep(1000);
+        }
+        if (this.localID === 0 || !stillHere())
+        {
+            return;
+        }
+
+        const wornItems = (): Set<string> =>
+        {
+            const ids = new Set<string>();
+            for (const obj of region.objects.getObjectsByParent(this.localID))
+            {
+                if (obj.hasNameValueEntry('AttachItemID'))
+                {
+                    ids.add(obj.getNameValueEntry('AttachItemID').toLowerCase());
+                }
+            }
+            return ids;
+        };
+
+        // Settle: the same attachments for 5 s in a row, or 30 s at most.
+        let last = -1;
+        let stable = 0;
+        for (let i = 0; i < 30 && stable < 5; i++)
+        {
+            await sleep(1000);
+            const n = wornItems().size;
+            stable = n === last ? stable + 1 : 0;
+            last = n;
+        }
+        if (!stillHere())
+        {
+            return;
+        }
+
+        const outfit = await this.getWearables();
+        const worn = wornItems();
+        const missing: { itemID: UUID, item: InventoryItem }[] = [];
+        for (const item of outfit.items)
+        {
+            let target: string | undefined = undefined;
+            if (item.type === AssetType.Link && (item.inventoryType === InventoryType.Object || item.inventoryType === InventoryType.Attachment))
+            {
+                target = item.assetID.toString();
+            }
+            else if (item.type === AssetType.Object)
+            {
+                target = item.itemID.toString();
+            }
+            if (target === undefined || worn.has(target.toLowerCase()) || missing.some((m) => m.itemID.toString() === target))
+            {
+                continue;
+            }
+            missing.push({ itemID: new UUID(target), item });
+        }
+        if (missing.length === 0)
+        {
+            return;
+        }
+
+        const compoundID = UUID.random();
+        const perMessage = 20;
+        for (let first = 0; first < missing.length; first += perMessage)
+        {
+            const msg = new RezMultipleAttachmentsFromInvMessage();
+            msg.AgentData = {
+                AgentID: this.agentID,
+                SessionID: circuit.sessionID
+            };
+            msg.HeaderData = {
+                CompoundMsgID: compoundID,
+                TotalObjects: missing.length,
+                FirstDetachAll: false
+            };
+            msg.ObjectData = missing.slice(first, first + perMessage).map(({ itemID, item }) => ({
+                ItemID: itemID,
+                OwnerID: this.agentID,
+                AttachmentPt: 0x80 | AttachmentPoint.Default,
+                ItemFlags: item.flags,
+                GroupMask: item.permissions.groupMask,
+                EveryoneMask: item.permissions.everyoneMask,
+                NextOwnerMask: item.permissions.nextOwnerMask,
+                Name: Utils.StringToBuffer(item.name),
+                Description: Utils.StringToBuffer(item.description)
+            }));
+            circuit.sendMessage(msg, PacketFlags.Reliable);
+        }
     }
 
     public async getWearables(): Promise<InventoryFolder>
