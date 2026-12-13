@@ -241,20 +241,30 @@ export class ObjectStoreFull extends ObjectStoreLite implements IObjectStore
         rmo.ObjectData = [];
         for (const obj of objectUpdateCached.ObjectData)
         {
-            if (!this.objects.has(obj.ID))
+            const known = this.objects.get(obj.ID);
+            if (known && (!this.objectCache || known.CRC === obj.CRC))
             {
-                rmo.ObjectData.push({
-                    CacheMissType: 0,
-                    ID: obj.ID
-                });
+                continue;
             }
+            const cached = this.objectCache?.lookup(obj.ID, obj.CRC);
+            if (cached !== undefined && cached !== 'changed')
+            {
+                // Same CRC: the cached update is the object's current state.
+                this.compressedObject(cached.updateFlags, cached.data, true);
+                if (cached.materialOverrides !== undefined)
+                {
+                    this.materialOverrides(cached.materialOverrides, true);
+                }
+                continue;
+            }
+            rmo.ObjectData.push({
+                // As the viewer: 0 = not cached at all, 1 = cached with another CRC.
+                CacheMissType: cached === 'changed' ? 1 : 0,
+                ID: obj.ID
+            });
         }
         if (rmo.ObjectData.length > 0)
         {
-            if (!this.circuit)
-            {
-                return;
-            }
             this.circuit.sendMessage(rmo, 0 as PacketFlags);
         }
     }
@@ -263,224 +273,237 @@ export class ObjectStoreFull extends ObjectStoreLite implements IObjectStore
     {
         for (const obj of objectUpdateCompressed.ObjectData)
         {
-            const flags = obj.UpdateFlags;
-            const buf = obj.Data;
-            let pos = 0;
+            this.compressedObject(obj.UpdateFlags, obj.Data, false);
+        }
+    }
 
-            const fullID = new UUID(buf, pos);
-            pos += 16;
-            const localID = buf.readUInt32LE(pos);
+    /**
+     * One compressed full update (ObjectUpdateCompressed ObjectData.Data); fromCache
+     * when replayed from the object cache rather than received.
+     */
+    protected compressedObject(flags: number, buf: Buffer, fromCache: boolean): void
+    {
+        let pos = 0;
+
+        const fullID = new UUID(buf, pos);
+        pos += 16;
+        const localID = buf.readUInt32LE(pos);
+        pos += 4;
+        const pcode: PCode = buf.readUInt8(pos++);
+        let newObj = false;
+        let o = this.objects.get(localID);
+        if (!o)
+        {
+            newObj = true;
+            o = new GameObject();
+            o.region = this.agent.currentRegion;
+            this.objects.set(localID, o);
+        }
+        o.ID = localID;
+        this.objectsByUUID.set(fullID.toString(), localID);
+        o.FullID = fullID;
+        o.Flags = flags;
+        o.PCode = pcode;
+        o.deleted = false;
+        o.State = buf.readUInt8(pos++);
+        o.CRC = buf.readUInt32LE(pos);
+        pos = pos + 4;
+        o.Material = buf.readUInt8(pos++);
+        o.ClickAction = buf.readUInt8(pos++);
+        o.Scale = new Vector3(buf, pos, false);
+        pos = pos + 12;
+        o.Position = new Vector3(buf, pos, false);
+        pos = pos + 12;
+        o.Rotation = new Quaternion(buf, pos);
+        pos = pos + 12;
+        const compressedflags: CompressedFlags = buf.readUInt32LE(pos);
+        pos = pos + 4;
+        o.OwnerID = new UUID(buf, pos);
+        pos += 16;
+
+        if (compressedflags & CompressedFlags.HasAngularVelocity)
+        {
+            o.AngularVelocity = new Vector3(buf, pos, false);
+            pos = pos + 12;
+        }
+        let newParentID = 0;
+        if (compressedflags & CompressedFlags.HasParent)
+        {
+            newParentID = buf.readUInt32LE(pos);
             pos += 4;
-            const pcode: PCode = buf.readUInt8(pos++);
-            let newObj = false;
-            let o = this.objects.get(localID);
-            if (!o)
+        }
+        o.ParentID = newParentID;
+        let add = true;
+        if (!newObj && o.ParentID !== undefined)
+        {
+            const obsByParent = this.objectsByParent.get(o.ParentID);
+            if (newParentID !== o.ParentID && obsByParent)
             {
-                newObj = true;
-                o = new GameObject();
-                o.region = this.agent.currentRegion;
-                this.objects.set(localID, o);
+                const index = obsByParent.indexOf(localID);
+                if (index !== -1)
+                {
+                    obsByParent.splice(index, 1);
+                }
             }
-            o.ID = localID;
-            this.objectsByUUID.set(fullID.toString(), localID);
-            o.FullID = fullID;
-            o.Flags = flags;
-            o.PCode = pcode;
-            o.deleted = false;
-            o.State = buf.readUInt8(pos++);
-            o.CRC = buf.readUInt32LE(pos);
-            pos = pos + 4;
-            o.Material = buf.readUInt8(pos++);
-            o.ClickAction = buf.readUInt8(pos++);
-            o.Scale = new Vector3(buf, pos, false);
-            pos = pos + 12;
-            o.Position = new Vector3(buf, pos, false);
-            pos = pos + 12;
-            o.Rotation = new Quaternion(buf, pos);
-            pos = pos + 12;
-            const compressedflags: CompressedFlags = buf.readUInt32LE(pos);
-            pos = pos + 4;
-            o.OwnerID = new UUID(buf, pos);
-            pos += 16;
+            else if (obsByParent)
+            {
+                add = false;
+            }
+        }
+        if (add)
+        {
+            let objsByNewParent = this.objectsByParent.get(newParentID);
+            if (!objsByNewParent)
+            {
+                objsByNewParent = [];
+                this.objectsByParent.set(newParentID, objsByNewParent);
+            }
+            objsByNewParent.push(localID);
+        }
 
-            if (compressedflags & CompressedFlags.HasAngularVelocity)
+        if (pcode !== PCode.Avatar && newObj && this.options & BotOptionFlags.StoreMyAttachmentsOnly && (this.agent.localID !== 0 && o.ParentID !== this.agent.localID))
+        {
+            // Drop object
+            this.deleteObject(localID);
+            return;
+        }
+        else
+        {
+            if (o.ParentID !== undefined && o.ParentID !== 0 && !this.objects.has(o.ParentID) && !o.IsAttachment)
             {
-                o.AngularVelocity = new Vector3(buf, pos, false);
-                pos = pos + 12;
-            }
-            let newParentID = 0;
-            if (compressedflags & CompressedFlags.HasParent)
-            {
-                newParentID = buf.readUInt32LE(pos);
-                pos += 4;
-            }
-            o.ParentID = newParentID;
-            let add = true;
-            if (!newObj && o.ParentID !== undefined)
-            {
-                const obsByParent = this.objectsByParent.get(o.ParentID);
-                if (newParentID !== o.ParentID && obsByParent)
+                this.requestMissingObject(o.ParentID).catch((e: unknown) =>
                 {
-                    const index = obsByParent.indexOf(localID);
-                    if (index !== -1)
-                    {
-                        obsByParent.splice(index, 1);
-                    }
-                }
-                else if (obsByParent)
-                {
-                    add = false;
-                }
+                    console.error(e);
+                });
             }
-            if (add)
+            if (compressedflags & CompressedFlags.Tree)
             {
-                let objsByNewParent = this.objectsByParent.get(newParentID);
-                if (!objsByNewParent)
-                {
-                    objsByNewParent = [];
-                    this.objectsByParent.set(newParentID, objsByNewParent);
-                }
-                objsByNewParent.push(localID);
+                o.TreeSpecies = buf.readUInt8(pos++);
             }
+            else if (compressedflags & CompressedFlags.ScratchPad)
+            {
+                o.TreeSpecies = 0;
+                const scratchPadSize = buf.readUInt8(pos++);
+                // Ignore this data
+                pos = pos + scratchPadSize;
+            }
+            if (compressedflags & CompressedFlags.HasText)
+            {
+                // Read null terminated string
+                const result = Utils.BufferToString(buf, pos);
 
-            if (pcode !== PCode.Avatar && newObj && this.options & BotOptionFlags.StoreMyAttachmentsOnly && (this.agent.localID !== 0 && o.ParentID !== this.agent.localID))
-            {
-                // Drop object
-                this.deleteObject(localID);
-                return;
+                pos += result.readLength;
+                o.Text = result.result;
+                o.TextColor = new Color4(buf, pos, false, true);
+                pos = pos + 4;
             }
             else
             {
-                if (o.ParentID !== undefined && o.ParentID !== 0 && !this.objects.has(o.ParentID) && !o.IsAttachment)
-                {
-                    this.requestMissingObject(o.ParentID).catch((e: unknown) =>
-                    {
-                        console.error(e);
-                    });
-                }
-                if (compressedflags & CompressedFlags.Tree)
-                {
-                    o.TreeSpecies = buf.readUInt8(pos++);
-                }
-                else if (compressedflags & CompressedFlags.ScratchPad)
-                {
-                    o.TreeSpecies = 0;
-                    const scratchPadSize = buf.readUInt8(pos++);
-                    // Ignore this data
-                    pos = pos + scratchPadSize;
-                }
-                if (compressedflags & CompressedFlags.HasText)
-                {
-                    // Read null terminated string
-                    const result = Utils.BufferToString(buf, pos);
-
-                    pos += result.readLength;
-                    o.Text = result.result;
-                    o.TextColor = new Color4(buf, pos, false, true);
-                    pos = pos + 4;
-                }
-                else
-                {
-                    o.Text = '';
-                }
-                if (compressedflags & CompressedFlags.MediaURL)
-                {
-                    const result = Utils.BufferToString(buf, pos);
-
-                    pos += result.readLength;
-                    o.MediaURL = result.result;
-                }
-                if (compressedflags & CompressedFlags.HasParticles)
-                {
-                    o.Particles = ParticleSystem.from(buf.subarray(pos, pos + 86));
-                    pos += 86;
-                }
-
-                // Extra params
-                const extraParamsLength = ExtraParams.getLengthOfParams(buf, pos);
-                o.extraParams = ExtraParams.from(buf.subarray(pos, pos + extraParamsLength));
-                pos += extraParamsLength;
-
-                if (compressedflags & CompressedFlags.HasSound)
-                {
-                    o.Sound = new UUID(buf, pos);
-                    pos = pos + 16;
-                    o.SoundGain = buf.readFloatLE(pos);
-                    pos += 4;
-                    o.SoundFlags = buf.readUInt8(pos++);
-                    o.SoundRadius = buf.readFloatLE(pos);
-                    pos = pos + 4;
-                }
-                if (compressedflags & CompressedFlags.HasNameValues)
-                {
-                    const result = Utils.BufferToString(buf, pos);
-                    o.NameValue = this.parseNameValues(result.result);
-                    pos += result.readLength;
-                }
-                o.PathCurve = buf.readUInt8(pos++);
-                o.PathBegin = Utils.unpackBeginCut(buf.readUInt16LE(pos));
-                pos = pos + 2;
-                o.PathEnd = Utils.unpackEndCut(buf.readUInt16LE(pos));
-                pos = pos + 2;
-                o.PathScaleX = Utils.unpackPathScale(buf.readUInt8(pos++));
-                o.PathScaleY = Utils.unpackPathScale(buf.readUInt8(pos++));
-                o.PathShearX = Utils.unpackPathShear(buf.readUInt8(pos++));
-                o.PathShearY = Utils.unpackPathShear(buf.readUInt8(pos++));
-                o.PathTwist = Utils.unpackPathTwist(buf.readUInt8(pos++));
-                o.PathTwistBegin = Utils.unpackPathTwist(buf.readUInt8(pos++));
-                o.PathRadiusOffset = Utils.unpackPathTwist(buf.readUInt8(pos++));
-                o.PathTaperX = Utils.unpackPathTaper(buf.readUInt8(pos++));
-                o.PathTaperY = Utils.unpackPathTaper(buf.readUInt8(pos++));
-                o.PathRevolutions = Utils.unpackPathRevolutions(buf.readUInt8(pos++));
-                o.PathSkew = Utils.unpackPathTwist(buf.readUInt8(pos++));
-                o.ProfileCurve = buf.readUInt8(pos++);
-                o.ProfileBegin = Utils.unpackBeginCut(buf.readUInt16LE(pos));
-                pos = pos + 2;
-                o.ProfileEnd = Utils.unpackEndCut(buf.readUInt16LE(pos));
-                pos = pos + 2;
-                o.ProfileHollow = Utils.unpackProfileHollow(buf.readUInt16LE(pos));
-                pos = pos + 2;
-                const textureEntryLength = buf.readUInt32LE(pos);
-                pos = pos + 4;
-                if (o.TextureEntry?.gltfMaterialOverrides && !this.cachedMaterialOverrides.has(o.ID))
-                {
-                    this.cachedMaterialOverrides.set(o.ID, o.TextureEntry.gltfMaterialOverrides);
-                }
-                o.TextureEntry = TextureEntry.from(buf.subarray(pos, pos + textureEntryLength));
-                const override = this.cachedMaterialOverrides.get(o.ID);
-                if (override)
-                {
-                    o.TextureEntry.gltfMaterialOverrides = override;
-                    this.cachedMaterialOverrides.delete(o.ID);
-                }
-                pos = pos + textureEntryLength;
-
-                if (compressedflags & CompressedFlags.TextureAnimation)
-                {
-                    const textureAnimLength = buf.readUInt32LE(pos);
-                    pos = pos + 4;
-                    o.textureAnim = TextureAnim.from(buf.subarray(pos, pos + textureAnimLength));
-                    pos = pos + textureAnimLength;
-                }
-
-                if (compressedflags & CompressedFlags.HasParticlesNew)
-                {
-                    const particles = ParticleSystem.fromCompressed(buf, pos);
-                    o.Particles = particles.particleSystem;
-                    pos = pos + particles.readLength;
-                }
-
-                o.IsAttachment = (compressedflags & CompressedFlags.HasNameValues) !== 0 && o.ParentID !== 0;
-                if (o.IsAttachment && o.State !== undefined)
-                {
-                    o.attachmentPoint = this.decodeAttachPoint(o.State);
-                }
-
-                this.insertIntoRtree(o);
-
-                this.notifyObjectUpdate(newObj, o);
-                o.onTextureUpdate.next();
+                o.Text = '';
             }
+            if (compressedflags & CompressedFlags.MediaURL)
+            {
+                const result = Utils.BufferToString(buf, pos);
+
+                pos += result.readLength;
+                o.MediaURL = result.result;
+            }
+            if (compressedflags & CompressedFlags.HasParticles)
+            {
+                o.Particles = ParticleSystem.from(buf.subarray(pos, pos + 86));
+                pos += 86;
+            }
+
+            // Extra params
+            const extraParamsLength = ExtraParams.getLengthOfParams(buf, pos);
+            o.extraParams = ExtraParams.from(buf.subarray(pos, pos + extraParamsLength));
+            pos += extraParamsLength;
+
+            if (compressedflags & CompressedFlags.HasSound)
+            {
+                o.Sound = new UUID(buf, pos);
+                pos = pos + 16;
+                o.SoundGain = buf.readFloatLE(pos);
+                pos += 4;
+                o.SoundFlags = buf.readUInt8(pos++);
+                o.SoundRadius = buf.readFloatLE(pos);
+                pos = pos + 4;
+            }
+            if (compressedflags & CompressedFlags.HasNameValues)
+            {
+                const result = Utils.BufferToString(buf, pos);
+                o.NameValue = this.parseNameValues(result.result);
+                pos += result.readLength;
+            }
+            o.PathCurve = buf.readUInt8(pos++);
+            o.PathBegin = Utils.unpackBeginCut(buf.readUInt16LE(pos));
+            pos = pos + 2;
+            o.PathEnd = Utils.unpackEndCut(buf.readUInt16LE(pos));
+            pos = pos + 2;
+            o.PathScaleX = Utils.unpackPathScale(buf.readUInt8(pos++));
+            o.PathScaleY = Utils.unpackPathScale(buf.readUInt8(pos++));
+            o.PathShearX = Utils.unpackPathShear(buf.readUInt8(pos++));
+            o.PathShearY = Utils.unpackPathShear(buf.readUInt8(pos++));
+            o.PathTwist = Utils.unpackPathTwist(buf.readUInt8(pos++));
+            o.PathTwistBegin = Utils.unpackPathTwist(buf.readUInt8(pos++));
+            o.PathRadiusOffset = Utils.unpackPathTwist(buf.readUInt8(pos++));
+            o.PathTaperX = Utils.unpackPathTaper(buf.readUInt8(pos++));
+            o.PathTaperY = Utils.unpackPathTaper(buf.readUInt8(pos++));
+            o.PathRevolutions = Utils.unpackPathRevolutions(buf.readUInt8(pos++));
+            o.PathSkew = Utils.unpackPathTwist(buf.readUInt8(pos++));
+            o.ProfileCurve = buf.readUInt8(pos++);
+            o.ProfileBegin = Utils.unpackBeginCut(buf.readUInt16LE(pos));
+            pos = pos + 2;
+            o.ProfileEnd = Utils.unpackEndCut(buf.readUInt16LE(pos));
+            pos = pos + 2;
+            o.ProfileHollow = Utils.unpackProfileHollow(buf.readUInt16LE(pos));
+            pos = pos + 2;
+            const textureEntryLength = buf.readUInt32LE(pos);
+            pos = pos + 4;
+            if (o.TextureEntry?.gltfMaterialOverrides && !this.cachedMaterialOverrides.has(o.ID))
+            {
+                this.cachedMaterialOverrides.set(o.ID, o.TextureEntry.gltfMaterialOverrides);
+            }
+            o.TextureEntry = TextureEntry.from(buf.subarray(pos, pos + textureEntryLength));
+            const override = this.cachedMaterialOverrides.get(o.ID);
+            if (override)
+            {
+                o.TextureEntry.gltfMaterialOverrides = override;
+                this.cachedMaterialOverrides.delete(o.ID);
+            }
+            pos = pos + textureEntryLength;
+
+            if (compressedflags & CompressedFlags.TextureAnimation)
+            {
+                const textureAnimLength = buf.readUInt32LE(pos);
+                pos = pos + 4;
+                o.textureAnim = TextureAnim.from(buf.subarray(pos, pos + textureAnimLength));
+                pos = pos + textureAnimLength;
+            }
+
+            if (compressedflags & CompressedFlags.HasParticlesNew)
+            {
+                const particles = ParticleSystem.fromCompressed(buf, pos);
+                o.Particles = particles.particleSystem;
+                pos = pos + particles.readLength;
+            }
+
+            o.IsAttachment = (compressedflags & CompressedFlags.HasNameValues) !== 0 && o.ParentID !== 0;
+            if (o.IsAttachment && o.State !== undefined)
+            {
+                o.attachmentPoint = this.decodeAttachPoint(o.State);
+            }
+
+            if (!fromCache && this.objectCache && pcode !== PCode.Avatar && !o.IsAttachment && o.CRC !== undefined)
+            {
+                // Copied: the packet's buffer is not ours to keep.
+                this.objectCache.store(localID, { crc: o.CRC, updateFlags: flags, data: Buffer.from(buf) });
+            }
+
+            this.insertIntoRtree(o);
+
+            this.notifyObjectUpdate(newObj, o);
+            o.onTextureUpdate.next();
         }
     }
 

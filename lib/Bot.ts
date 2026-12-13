@@ -31,6 +31,7 @@ import { Vector3 } from './classes/Vector3';
 import type { RegionHandshakeMessage } from './classes/messages/RegionHandshake';
 import type { AgentMovementCompleteMessage } from './classes/messages/AgentMovementComplete';
 import type { Subscription } from 'rxjs';
+import type { IObjectCache } from './classes/interfaces/IObjectCache';
 
 export class Bot
 {
@@ -51,6 +52,11 @@ export class Bot
     }>();
     private stay = false;
 
+    /**
+     * An object cache (like the viewer's): when set, cache probes from the sim are
+     * answered from it and only missing or changed objects are requested.
+     */
+    public objectCache?: IObjectCache;
     private _agent?: Agent;
     private _currentRegion?: Region;
     private _clientCommands?: ClientCommands;
@@ -292,8 +298,31 @@ export class Bot
             AgentID: this.agent.agentID,
             SessionID: circuit.sessionID
         };
+        let flags = RegionProtocolFlags.SelfAppearanceSupport | RegionProtocolFlags.AgentAppearanceService;
+        if (this.objectCache)
+        {
+            let cache;
+            try
+            {
+                cache = await this.objectCache.openRegion(
+                    handshakeMessage.RegionInfo2.RegionID,
+                    handshakeMessage.RegionInfo.CacheID,
+                    Utils.BufferToStringSimple(handshakeMessage.RegionInfo.SimName)
+                );
+            }
+            catch (e: unknown)
+            {
+                console.error('Object cache: could not open the region', e);
+            }
+            this.currentRegion.objects.setObjectCache(cache);
+            if (cache?.size === 0)
+            {
+                // Nothing cached: the sim sends full updates instead of cache probes.
+                flags |= RegionProtocolFlags.ObjectCacheEmpty;
+            }
+        }
         handshakeReply.RegionInfo = {
-            Flags: RegionProtocolFlags.SelfAppearanceSupport | RegionProtocolFlags.AgentAppearanceService
+            Flags: flags
         };
         await circuit.waitForAck(circuit.sendMessage(handshakeReply, PacketFlags.Reliable), 10000);
 

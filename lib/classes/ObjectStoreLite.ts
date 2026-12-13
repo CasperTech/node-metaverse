@@ -13,6 +13,7 @@ import { Utils } from './Utils';
 import type { ClientEvents } from './ClientEvents';
 import type { KillObjectMessage } from './messages/KillObject';
 import type { IObjectStore } from './interfaces/IObjectStore';
+import type { IObjectCacheRegion } from './interfaces/IObjectCache';
 import { NameValue } from './NameValue';
 import { GameObject } from './public/GameObject';
 import type { RBush3D } from 'rbush-3d/dist';
@@ -61,6 +62,8 @@ export class ObjectStoreLite implements IObjectStore
     protected requestedObjects = new Set<number>();
     protected deadObjects: number[] = [];
     protected persist = false;
+    /** The region's object cache, when the bot has one (Bot.objectCache). */
+    protected objectCache?: IObjectCacheRegion;
     protected cachedMaterialOverrides = new Map<number, Map<number, LLGLTFMaterialOverride>>();
     protected pendingObjectProperties = new Map<string, {
         ObjectID: UUID;
@@ -127,134 +130,7 @@ export class ObjectStoreLite implements IObjectStore
                     const genMsg = packet.message as GenericStreamingMessageMessage;
                     if (genMsg.MethodData.Method === 0x4175)
                     {
-                        // LLSD Notation format
-                        const result = LLSD.parseNotation(genMsg.DataBlock.Data.toString('utf-8'));
-                        if (result instanceof LLSDMap)
-                        {
-                            const localID = result.get('id');
-                            if (!(localID instanceof LLSDInteger))
-                            {
-                                return;
-                            }
-                            const tes = result.get('te');
-                            const ods = result.get('od');
-
-                            const overrides = new Map<number, LLGLTFMaterialOverride>();
-
-                            if (Array.isArray(tes) && Array.isArray(ods) && tes.length === ods.length)
-                            {
-                                for (let x = 0; x < tes.length; x++)
-                                {
-                                    const te = tes[x];
-                                    if (!(te instanceof LLSDInteger))
-                                    {
-                                        continue;
-                                    }
-
-                                    const params = ods[x];
-                                    if (!(params instanceof LLSDMap))
-                                    {
-                                        continue;
-                                    }
-
-                                    const textureIDs = params.get('tex') as (UUID | null)[] | undefined;
-                                    const baseColor = params.get('bc') as [LLSDReal, LLSDReal, LLSDReal, LLSDReal] | undefined;
-                                    const emissiveColor = params.get('ec') as LLSDReal | undefined;
-                                    const metallicFactor = params.get('mf') as LLSDReal | undefined;
-                                    const roughnessFactor = params.get('rf') as LLSDReal | undefined;
-                                    const alphaMode = params.get('am') as LLSDInteger | undefined;
-                                    const alphaCutoff = params.get('ac') as LLSDReal | undefined;
-                                    const doubleSided = params.get('ds') as boolean | undefined;
-                                    const textureTransforms = params.get('ti') as (LLSDMap &{
-                                        o: LLSDReal[]
-                                        s: LLSDReal[],
-                                        r: LLSDReal
-                                    })[] | undefined;
-
-                                    const override = new LLGLTFMaterialOverride();
-                                    overrides.set(te.valueOf(), override);
-
-                                    if (textureIDs !== undefined && Array.isArray(textureIDs))
-                                    {
-                                        override.textures = [];
-                                        for (const tex of textureIDs)
-                                        {
-                                            if (tex instanceof UUID)
-                                            {
-                                                override.textures.push(tex.toString());
-                                            }
-                                            else
-                                            {
-                                                override.textures.push(null);
-                                            }
-                                        }
-                                    }
-
-                                    if (baseColor !== undefined && Array.isArray(baseColor) && baseColor.length === 4)
-                                    {
-                                        override.baseColor = LLSDArray.toNumberArray(baseColor);
-                                    }
-
-                                    if (emissiveColor !== undefined && Array.isArray(emissiveColor) && emissiveColor.length === 3)
-                                    {
-                                        override.emissiveFactor = LLSDArray.toNumberArray(emissiveColor);
-                                    }
-
-                                    if (metallicFactor !== undefined)
-                                    {
-                                        override.metallicFactor = metallicFactor.valueOf();
-                                    }
-
-                                    if (roughnessFactor !== undefined)
-                                    {
-                                        override.roughnessFactor = roughnessFactor.valueOf();
-                                    }
-
-                                    if (alphaMode !== undefined)
-                                    {
-                                        override.alphaMode = alphaMode.valueOf();
-                                    }
-
-                                    if (alphaCutoff !== undefined)
-                                    {
-                                        override.alphaCutoff = alphaCutoff.valueOf();
-                                    }
-
-                                    if (doubleSided !== undefined)
-                                    {
-                                        override.doubleSided = doubleSided;
-                                    }
-
-                                    if (textureTransforms !== undefined && Array.isArray(textureTransforms))
-                                    {
-                                        override.textureTransforms = [];
-                                        for (const transform of textureTransforms)
-                                        {
-                                            const o = transform?.get('o') as LLSDReal[] | undefined;
-                                            const s = transform?.get('s') as LLSDReal[] | undefined;
-                                            const r = transform?.get('r') as LLSDReal | undefined;
-                                            const tObj = {
-                                                offset: o !== undefined ? LLSDArray.toNumberArray(o) : undefined,
-                                                scale: s !== undefined ? LLSDArray.toNumberArray(s) : undefined,
-                                                rotation: r !== undefined ? r.valueOf() : undefined
-                                            }
-                                            override.textureTransforms.push(tObj);
-                                        }
-                                    }
-
-                                }
-                                const obj = this.objects.get(localID.valueOf());
-                                const textureEntry = obj?.TextureEntry;
-                                if (textureEntry)
-                                {
-                                    textureEntry.gltfMaterialOverrides = overrides;
-                                }
-                                else
-                                {
-                                    this.cachedMaterialOverrides.set(localID.valueOf(), overrides);
-                                }
-                            }
-                        }
+                        this.materialOverrides(genMsg.DataBlock.Data.toString('utf-8'));
                     }
                     break;
                 }
@@ -381,6 +257,12 @@ export class ObjectStoreLite implements IObjectStore
                 }
             }, 1000)
         }
+    }
+
+    /** Use this region's object cache: probes are answered from it, and full updates stored in it. */
+    public setObjectCache(cache: IObjectCacheRegion | undefined): void
+    {
+        this.objectCache = cache;
     }
 
     public setPersist(persist: boolean): void
@@ -1352,15 +1234,165 @@ export class ObjectStoreLite implements IObjectStore
         // Not implemented
     }
 
+    /** A GLTF material override message (LLSD notation); fromCache when replayed from the object cache. */
+    protected materialOverrides(notation: string, fromCache = false): void
+    {
+        const result = LLSD.parseNotation(notation);
+        if (result instanceof LLSDMap)
+        {
+            const localID = result.get('id');
+            if (!(localID instanceof LLSDInteger))
+            {
+                return;
+            }
+            if (!fromCache)
+            {
+                this.objectCache?.storeMaterialOverrides(localID.valueOf(), notation);
+            }
+            const tes = result.get('te');
+            const ods = result.get('od');
+
+            const overrides = new Map<number, LLGLTFMaterialOverride>();
+
+            if (Array.isArray(tes) && Array.isArray(ods) && tes.length === ods.length)
+            {
+                for (let x = 0; x < tes.length; x++)
+                {
+                    const te = tes[x];
+                    if (!(te instanceof LLSDInteger))
+                    {
+                        continue;
+                    }
+
+                    const params = ods[x];
+                    if (!(params instanceof LLSDMap))
+                    {
+                        continue;
+                    }
+
+                    const textureIDs = params.get('tex') as (UUID | null)[] | undefined;
+                    const baseColor = params.get('bc') as [LLSDReal, LLSDReal, LLSDReal, LLSDReal] | undefined;
+                    const emissiveColor = params.get('ec') as LLSDReal | undefined;
+                    const metallicFactor = params.get('mf') as LLSDReal | undefined;
+                    const roughnessFactor = params.get('rf') as LLSDReal | undefined;
+                    const alphaMode = params.get('am') as LLSDInteger | undefined;
+                    const alphaCutoff = params.get('ac') as LLSDReal | undefined;
+                    const doubleSided = params.get('ds') as boolean | undefined;
+                    const textureTransforms = params.get('ti') as (LLSDMap &{
+                        o: LLSDReal[]
+                        s: LLSDReal[],
+                        r: LLSDReal
+                    })[] | undefined;
+
+                    const override = new LLGLTFMaterialOverride();
+                    overrides.set(te.valueOf(), override);
+
+                    if (textureIDs !== undefined && Array.isArray(textureIDs))
+                    {
+                        override.textures = [];
+                        for (const tex of textureIDs)
+                        {
+                            if (tex instanceof UUID)
+                            {
+                                override.textures.push(tex.toString());
+                            }
+                            else
+                            {
+                                override.textures.push(null);
+                            }
+                        }
+                    }
+
+                    if (baseColor !== undefined && Array.isArray(baseColor) && baseColor.length === 4)
+                    {
+                        override.baseColor = LLSDArray.toNumberArray(baseColor);
+                    }
+
+                    if (emissiveColor !== undefined && Array.isArray(emissiveColor) && emissiveColor.length === 3)
+                    {
+                        override.emissiveFactor = LLSDArray.toNumberArray(emissiveColor);
+                    }
+
+                    if (metallicFactor !== undefined)
+                    {
+                        override.metallicFactor = metallicFactor.valueOf();
+                    }
+
+                    if (roughnessFactor !== undefined)
+                    {
+                        override.roughnessFactor = roughnessFactor.valueOf();
+                    }
+
+                    if (alphaMode !== undefined)
+                    {
+                        override.alphaMode = alphaMode.valueOf();
+                    }
+
+                    if (alphaCutoff !== undefined)
+                    {
+                        override.alphaCutoff = alphaCutoff.valueOf();
+                    }
+
+                    if (doubleSided !== undefined)
+                    {
+                        override.doubleSided = doubleSided;
+                    }
+
+                    if (textureTransforms !== undefined && Array.isArray(textureTransforms))
+                    {
+                        override.textureTransforms = [];
+                        for (const transform of textureTransforms)
+                        {
+                            const o = transform?.get('o') as LLSDReal[] | undefined;
+                            const s = transform?.get('s') as LLSDReal[] | undefined;
+                            const r = transform?.get('r') as LLSDReal | undefined;
+                            const tObj = {
+                                offset: o !== undefined ? LLSDArray.toNumberArray(o) : undefined,
+                                scale: s !== undefined ? LLSDArray.toNumberArray(s) : undefined,
+                                rotation: r !== undefined ? r.valueOf() : undefined
+                            }
+                            override.textureTransforms.push(tObj);
+                        }
+                    }
+
+                }
+                const obj = this.objects.get(localID.valueOf());
+                const textureEntry = obj?.TextureEntry;
+                if (textureEntry)
+                {
+                    textureEntry.gltfMaterialOverrides = overrides;
+                }
+                else
+                {
+                    this.cachedMaterialOverrides.set(localID.valueOf(), overrides);
+                }
+            }
+        }
+    }
+
     protected killObject(killObj: KillObjectMessage): void
     {
         for (const obj of killObj.ObjectData)
         {
             const objectID = obj.ID;
+            if (this.objectCache)
+            {
+                this.forgetCached(objectID);
+            }
             if (this.objects.has(objectID))
             {
                 this.deleteObject(objectID);
             }
+        }
+    }
+
+    /** Removes a killed object and its children from the object cache. */
+    protected forgetCached(objectID: number): void
+    {
+        this.objectCache?.remove(objectID);
+        for (const child of this.objectsByParent.get(objectID) ?? [])
+        {
+            this.forgetCached(child);
         }
     }
 

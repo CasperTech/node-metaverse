@@ -1,3 +1,4 @@
+import type { IObjectCacheRegion } from './IObjectCache';
 import type { RBush3D } from 'rbush-3d/dist';
 import type { UUID } from '../UUID';
 import type { GameObject } from '../public/GameObject';
@@ -15,4 +16,5 @@ export interface IObjectStore
     getNumberOfObjects: () => number;
     getAllObjects: (options: GetObjectsOptions) => GameObject[];
     setPersist: (persist: boolean) => void;
+    setObjectCache: (cache: IObjectCacheRegion | undefined) => void;
 }
