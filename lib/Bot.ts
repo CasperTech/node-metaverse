@@ -57,6 +57,10 @@ export class Bot
      * answered from it and only missing or changed objects are requested.
      */
     public objectCache?: IObjectCache;
+
+    /** The bandwidth asked of each sim, in bits per second (AgentThrottle). */
+    public bandwidth = 1536000;
+
     private _agent?: Agent;
     private _currentRegion?: Region;
     private _clientCommands?: ClientCommands;
@@ -347,7 +351,7 @@ export class Bot
 
         if (this._clientCommands)
         {
-            await this._clientCommands.network.setBandwidth(1536000);
+            await this._clientCommands.network.setBandwidth(this.bandwidth);
         }
 
         const agentRequest = new AgentDataUpdateRequestMessage();
