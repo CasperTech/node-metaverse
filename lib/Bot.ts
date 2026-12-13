@@ -231,14 +231,26 @@ export class Bot
             AgentID: this.agent.agentID,
             SessionID: circuit.sessionID
         };
-        circuit.sendMessage(msg, PacketFlags.Reliable);
-        await circuit.waitForMessage<LogoutReplyMessage>(Message.LogoutReply, 5000);
+        // Close down locally whether or not the simulator answers: without this, a
+        // LogoutReply that didn't come (a busy simulator or a lost packet) threw
+        // here and skipped the shutdown below, leaving the circuit and the event
+        // queue running (reconnecting every 5 s). The simulator times the agent out.
+        let replied = true;
+        try
+        {
+            circuit.sendMessage(msg, PacketFlags.Reliable);
+            await circuit.waitForMessage<LogoutReplyMessage>(Message.LogoutReply, 5000);
+        }
+        catch (_error: unknown)
+        {
+            replied = false;
+        }
         this.stayRegion = '';
         this.stayPosition = new Vector3();
         this.closeCircuit();
         this.agent.shutdown();
         delete this._agent;
-        this.disconnected(true, 'Logout completed');
+        this.disconnected(true, replied ? 'Logout completed' : 'Logged out (no reply from the simulator)');
     }
 
     public agentID(): UUID
