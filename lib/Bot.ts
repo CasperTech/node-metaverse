@@ -297,7 +297,9 @@ export class Bot
         };
         await circuit.waitForAck(circuit.sendMessage(handshakeReply, PacketFlags.Reliable), 10000);
 
-        this.currentRegion.handshake(handshakeMessage).then(() =>
+        // Region.handshake needs two more round trips (RegionInfo, MapBlockReply) before the
+        // region's handle and details are set: awaited below, before connectToSim returns.
+        const arrived = this.currentRegion.handshake(handshakeMessage).then(() =>
         {
             regionName = this.currentRegion.regionName;
             console.log('Arrived in region: ' + regionName);
@@ -326,6 +328,7 @@ export class Bot
         };
         circuit.sendMessage(agentRequest, PacketFlags.Reliable);
         await this.agent.setInitialAppearance();
+        await arrived;
         this.agent.circuitActive();
 
         this.lastSuccessfulPing = new Date().getTime();
