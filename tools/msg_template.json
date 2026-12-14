@@ -10119,6 +10119,23 @@
                         "size": 1
                     }
                 ]
+            },
+            {
+                "name": "AttachmentBlock",
+                "type": "Variable",
+                "count": 1,
+                "params": [
+                    {
+                        "name": "ID",
+                        "type": "LLUUID",
+                        "size": 1
+                    },
+                    {
+                        "name": "AttachmentPoint",
+                        "type": "U8",
+                        "size": 1
+                    }
+                ]
             }
         ]
     },
