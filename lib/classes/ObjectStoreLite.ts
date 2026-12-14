@@ -740,6 +740,12 @@ export class ObjectStoreLite implements IObjectStore
         catch (_error: unknown)
         {
             this.requestedObjects.delete(localID);
+            if (this.objects.has(localID))
+            {
+                // It arrived another way (ObjectUpdateCompressed, or the cache) while we
+                // were only listening for a full ObjectUpdate: nothing is missing.
+                return;
+            }
             if (attempt < 5)
             {
                 await this.requestMissingObject(localID, ++attempt);
