@@ -43,6 +43,11 @@ export class Circuit
     private readonly receivedPackets = new Map<number, NodeJS.Timeout>();
     private active = false;
 
+    /** Packets received from the sim (duplicates not counted), and the sequence numbers seen. */
+    private packetsIn = 0;
+    private firstSequence = -1;
+    private lastSequence = -1;
+
     private readonly onPacketReceived: Subject<Packet>;
     private readonly onAckReceived: Subject<number>;
 
@@ -313,7 +318,10 @@ export class Circuit
         {
             this.client.close();
         }
-        this.client = dgram.createSocket('udp4');
+        // As the viewer (llmessage/net.cpp): a large receive buffer, so a burst of object
+        // updates isn't dropped by the OS while the event loop is busy. The OS default
+        // (64 KB or less on Windows) loses packets when many avatars arrive at once.
+        this.client = dgram.createSocket({ type: 'udp4', recvBufferSize: 800000, sendBufferSize: 200000 });
 
         this.client.on('message', (message, remote) =>
         {
@@ -324,6 +332,26 @@ export class Circuit
         });
 
         this.active = true;
+    }
+
+    /**
+     * Packets received from the sim and an estimate of those lost: the sim numbers its
+     * packets in order, so every number between the first and last seen that never
+     * arrived was lost (sent unreliably, never resent). Also the socket's buffer sizes.
+     */
+    public packetStats(): { received: number, lost: number, recvBuffer?: number }
+    {
+        const span = this.lastSequence < 0 ? 0 : this.lastSequence - this.firstSequence + 1;
+        let recvBuffer: number | undefined = undefined;
+        try
+        {
+            recvBuffer = this.client?.getRecvBufferSize();
+        }
+        catch
+        {
+            // Not bound yet
+        }
+        return { received: this.packetsIn, lost: Math.max(0, span - this.packetsIn), recvBuffer };
     }
 
     public shutdown(): void
@@ -588,6 +616,15 @@ export class Circuit
             return;
         }
         this.receivedPackets.set(packet.sequenceNumber, setTimeout(this.expireReceivedPacket.bind(this, packet.sequenceNumber), 10000));
+        this.packetsIn++;
+        if (this.firstSequence < 0 || packet.sequenceNumber < this.firstSequence)
+        {
+            this.firstSequence = packet.sequenceNumber;
+        }
+        if (packet.sequenceNumber > this.lastSequence)
+        {
+            this.lastSequence = packet.sequenceNumber;
+        }
 
         // console.log('<--- ' + packet.message.name);
 
