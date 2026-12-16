@@ -200,7 +200,7 @@ export class ObjectStoreLite implements IObjectStore
             }
         });
 
-        if (!(this.options & BotOptionFlags.LiteObjectStore))
+        if (!(this.options & BotOptionFlags.LiteObjectStore) && !(this.options & BotOptionFlags.NoSelectCreateSelected))
         {
             this.selectedChecker = setInterval(() =>
             {
@@ -710,17 +710,20 @@ export class ObjectStoreLite implements IObjectStore
         });
         this.circuit.sendMessage(rmo, PacketFlags.Reliable);
 
-        const selectObject = new ObjectSelectMessage();
-        selectObject.AgentData = {
-            AgentID: this.agent.agentID,
-            SessionID: this.circuit.sessionID
-        };
-        selectObject.ObjectData = [
-                {
-                    'ObjectLocalID': localID
-                }
-            ];
-        this.circuit.sendMessage(selectObject, PacketFlags.Reliable);
+        if (!(this.options & BotOptionFlags.NoSelectMissingObjects))
+        {
+            const selectObject = new ObjectSelectMessage();
+            selectObject.AgentData = {
+                AgentID: this.agent.agentID,
+                SessionID: this.circuit.sessionID
+            };
+            selectObject.ObjectData = [
+                    {
+                        'ObjectLocalID': localID
+                    }
+                ];
+            this.circuit.sendMessage(selectObject, PacketFlags.Reliable);
+        }
 
         try
         {
@@ -762,7 +765,8 @@ export class ObjectStoreLite implements IObjectStore
         }
         finally
         {
-            if (this.circuit)
+            // (Never selected with NoSelectMissingObjects.)
+            if (this.circuit && !(this.options & BotOptionFlags.NoSelectMissingObjects))
             {
                 const deselectObject = new ObjectDeselectMessage();
                 deselectObject.AgentData = {
