@@ -5,6 +5,7 @@ import { Quaternion } from '../Quaternion';
 import type { Subscription } from 'rxjs';
 import { Subject } from 'rxjs';
 import { UUID } from '../UUID';
+import { BotOptionFlags } from '../../enums/BotOptionFlags';
 
 export class Avatar extends AvatarQueryResult
 {
@@ -70,6 +71,11 @@ export class Avatar extends AvatarQueryResult
             const objs: GameObject[] = this._gameObject.region.objects.getObjectsByParent(this._gameObject.ID);
             for (const attachment of objs)
             {
+                if (this._gameObject.region.options & BotOptionFlags.NoResolveAttachments)
+                {
+                    this.addAttachment(attachment);
+                    continue;
+                }
                 this._gameObject.region.clientCommands.region.resolveObject(attachment, {}).then(() =>
                 {
                     this.addAttachment(attachment);

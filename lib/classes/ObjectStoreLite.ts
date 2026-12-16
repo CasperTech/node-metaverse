@@ -988,7 +988,7 @@ export class ObjectStoreLite implements IObjectStore
                             invItemID = new UUID(attach.value);
                         }
 
-                        this.agent.currentRegion.clientCommands.region.resolveObject(obj, {}).then(() =>
+                        const addToAvatar = (): void =>
                         {
                             try
                             {
@@ -1006,10 +1006,18 @@ export class ObjectStoreLite implements IObjectStore
                             {
                                 console.error(err);
                             }
-                        }).catch(() =>
+                        };
+                        if (this.options & BotOptionFlags.NoResolveAttachments)
                         {
-                            console.error('Failed to resolve new avatar attachment');
-                        });
+                            addToAvatar();
+                        }
+                        else
+                        {
+                            this.agent.currentRegion.clientCommands.region.resolveObject(obj, {}).then(addToAvatar).catch(() =>
+                            {
+                                console.error('Failed to resolve new avatar attachment');
+                            });
+                        }
 
                     }
                 }
