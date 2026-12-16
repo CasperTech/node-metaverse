@@ -45,6 +45,8 @@ export class Circuit
 
     /** Packets received from the sim (duplicates not counted), and the sequence numbers seen. */
     private packetsIn = 0;
+    /** Messages sent, by name: [messages, ObjectData blocks]; read and cleared by takeSentCounts. */
+    private sentCounts = new Map<string, [number, number]>();
     private firstSequence = -1;
     private lastSequence = -1;
 
@@ -77,6 +79,14 @@ export class Circuit
         {
             throw new Error('Attempting to send a message on a closed circuit');
         }
+        const counted = this.sentCounts.get(message.name) ?? [0, 0];
+        counted[0]++;
+        const blocks = (message as unknown as { ObjectData?: unknown }).ObjectData;
+        if (Array.isArray(blocks))
+        {
+            counted[1] += blocks.length;
+        }
+        this.sentCounts.set(message.name, counted);
         const packet: Packet = new Packet();
         packet.message = message;
         packet.sequenceNumber = this.sequenceNumber++;
@@ -352,6 +362,14 @@ export class Circuit
             // Not bound yet
         }
         return { received: this.packetsIn, lost: Math.max(0, span - this.packetsIn), recvBuffer };
+    }
+
+    /** Messages sent since the last call, by name: [messages, ObjectData blocks]. */
+    public takeSentCounts(): Map<string, [number, number]>
+    {
+        const counts = this.sentCounts;
+        this.sentCounts = new Map();
+        return counts;
     }
 
     public shutdown(): void
