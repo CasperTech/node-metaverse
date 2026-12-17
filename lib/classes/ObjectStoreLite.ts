@@ -34,6 +34,8 @@ import { NewObjectEvent } from '../events/NewObjectEvent';
 import { ObjectUpdatedEvent } from '../events/ObjectUpdatedEvent';
 import { CompressedFlags } from '../enums/CompressedFlags';
 import { Vector3 } from './Vector3';
+import { Vector4 } from './Vector4';
+import { TextureEntry } from './TextureEntry';
 import type { ObjectPhysicsDataEvent } from '../events/ObjectPhysicsDataEvent';
 import { ObjectResolvedEvent } from '../events/ObjectResolvedEvent';
 import { Avatar } from './public/Avatar';
@@ -1247,9 +1249,109 @@ export class ObjectStoreLite implements IObjectStore
         return (((state & mask) >>> 4) | ((state & ~mask) << 4)) >>> 0;
     }
 
-    protected objectUpdateTerse(_objectUpdateTerse: ImprovedTerseObjectUpdateMessage): void
+    /**
+     * Whether terse updates are applied to stored objects. The full store applies them by
+     * default; the lite store, and either store with StoreMyAttachmentsOnly, only with
+     * BotOptionFlags.TerseUpdates. NoTerseUpdates turns them off everywhere.
+     */
+    protected terseUpdatesEnabled(): boolean
     {
-        // Not implemented
+        if (this.options & BotOptionFlags.NoTerseUpdates)
+        {
+            return false;
+        }
+        if (this.options & BotOptionFlags.TerseUpdates)
+        {
+            return true;
+        }
+        return this.fullStore && !(this.options & BotOptionFlags.StoreMyAttachmentsOnly);
+    }
+
+    protected objectUpdateTerse(objectUpdateTerse: ImprovedTerseObjectUpdateMessage): void
+    {
+        // The sim's time dilation rides in every terse packet's header: report it whatever the
+        // options, since it's free and tells how busy the sim is.
+        const dilation = objectUpdateTerse.RegionData.TimeDilation / 65535.0;
+        this.clientEvents.onRegionTimeDilation.next(dilation);
+
+        if (!this.terseUpdatesEnabled())
+        {
+            return;
+        }
+        // StoreMyAttachmentsOnly keeps avatars and our attachments only: an object it doesn't
+        // know about is one it dropped, so it isn't asked for again.
+        const requestUnknown = !(this.options & BotOptionFlags.StoreMyAttachmentsOnly);
+
+        for (const objectData of objectUpdateTerse.ObjectData)
+        {
+            let pos = 0;
+            const localID = objectData.Data.readUInt32LE(pos);
+            pos = pos + 4;
+            const o = this.objects.get(localID);
+            if (!o)
+            {
+                if (requestUnknown)
+                {
+                    // We don't know about this object, so request it
+                    void this.requestMissingObject(localID);
+                }
+                continue;
+            }
+            o.State = objectData.Data.readUInt8(pos++);
+            const avatar: boolean = (objectData.Data.readUInt8(pos++) !== 0);
+            if (avatar)
+            {
+                o.CollisionPlane = new Vector4(objectData.Data, pos);
+                pos += 16;
+            }
+            o.Position = new Vector3(objectData.Data, pos);
+            pos += 12;
+            o.Velocity = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -128.0, 128.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -128.0, 128.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -128.0, 128.0)
+            ]);
+            pos += 6;
+            o.Acceleration = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -64.0, 64.0)
+            ]);
+            pos += 6;
+            o.Rotation = new Quaternion([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 6), -1.0, 1.0)
+            ]);
+            pos += 8;
+            o.AngularVelocity = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -64.0, 64.0)
+            ]);
+            pos += 6;
+
+            if (objectData.TextureEntry.length > 0)
+            {
+                // No idea why the first four bytes are skipped here.
+                if (o.TextureEntry?.gltfMaterialOverrides && !this.cachedMaterialOverrides.has(o.ID))
+                {
+                    this.cachedMaterialOverrides.set(o.ID, o.TextureEntry.gltfMaterialOverrides);
+                }
+                o.TextureEntry = TextureEntry.from(objectData.TextureEntry.subarray(4));
+                const override = this.cachedMaterialOverrides.get(o.ID);
+                if (override)
+                {
+                    o.TextureEntry.gltfMaterialOverrides = override;
+                    this.cachedMaterialOverrides.delete(o.ID);
+                }
+                o.onTextureUpdate.next();
+            }
+            // No-op in the lite store, which has no rtree.
+            this.insertIntoRtree(o);
+            this.notifyTerseUpdate(o);
+        }
     }
 
     /** A GLTF material override message (LLSD notation); fromCache when replayed from the object cache. */
