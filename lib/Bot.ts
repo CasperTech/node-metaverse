@@ -32,6 +32,7 @@ import type { RegionHandshakeMessage } from './classes/messages/RegionHandshake'
 import type { AgentMovementCompleteMessage } from './classes/messages/AgentMovementComplete';
 import type { Subscription } from 'rxjs';
 import type { IObjectCache } from './classes/interfaces/IObjectCache';
+import type { IThrottleShares } from './classes/interfaces/IThrottleShares';
 
 export class Bot
 {
@@ -60,6 +61,9 @@ export class Bot
 
     /** The bandwidth asked of each sim, in bits per second (AgentThrottle). */
     public bandwidth = 1536000;
+
+    /** How `bandwidth` is split between the sim's channels (DEFAULT_THROTTLE_SHARES when not set). */
+    public bandwidthShares?: IThrottleShares;
 
     private _agent?: Agent;
     private _currentRegion?: Region;
@@ -350,7 +354,7 @@ export class Bot
         // can go missing for good (BUG-233107: sending the AgentUpdate first, before the
         // reply, stopped it).
         // Sent at once; its ack isn't waited for, in case the sim holds it until the reply.
-        this._clientCommands?.network.setBandwidth(this.bandwidth).catch((e: unknown) =>
+        this._clientCommands?.network.setBandwidth(this.bandwidth, this.bandwidthShares).catch((e: unknown) =>
         {
             console.error('AgentThrottle not acknowledged', e);
         });
