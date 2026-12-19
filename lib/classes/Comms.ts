@@ -9,6 +9,10 @@ import type { ImprovedInstantMessageMessage } from './messages/ImprovedInstantMe
 import { Utils } from './Utils';
 import { InstantMessageDialog } from '../enums/InstantMessageDialog';
 import type { AlertMessageMessage } from './messages/AlertMessage';
+import type { AgentAlertMessageMessage } from './messages/AgentAlertMessage';
+import { parseRegionRestartAlert } from './RegionRestart';
+import type { AlertInfoBlock } from './RegionRestart';
+import { RegionRestartEvent } from '../events/RegionRestartEvent';
 import type { ClientEvents } from './ClientEvents';
 import type { ScriptDialogMessage } from './messages/ScriptDialog';
 import { InstantMessageEvent } from '../events/InstantMessageEvent';
@@ -44,6 +48,7 @@ export class Comms
             Message.ImprovedInstantMessage,
             Message.ChatFromSimulator,
             Message.AlertMessage,
+            Message.AgentAlertMessage,
             Message.ScriptDialog
         ], (packet: Packet) =>
         {
@@ -321,12 +326,19 @@ export class Comms
                     // TODO: this isn't finished
                     const alertm = packet.message as AlertMessageMessage;
                     const alertMessage = Utils.BufferToStringSimple(alertm.AlertData.Message);
+                    this.handleRegionRestartAlert(alertMessage, alertm.AlertInfo);
                     console.log('AlertMessage: ' + alertMessage);
                     for (const info of alertm.AlertInfo)
                     {
                         const alertInfoMessage = Utils.BufferToStringSimple(info.Message);
                         console.log('Alert info message: ' + alertInfoMessage);
                     }
+                    break;
+                }
+                case Message.AgentAlertMessage:
+                {
+                    const alertm = packet.message as AgentAlertMessageMessage;
+                    this.handleRegionRestartAlert(Utils.BufferToStringSimple(alertm.AlertData.Message), undefined);
                     break;
                 }
                 case Message.ScriptDialog:
@@ -366,6 +378,29 @@ export class Comms
             this.groupChatExpiredSub.unsubscribe();
             delete this.groupChatExpiredSub;
         }
+    }
+
+    /**
+     * Mirrors the official viewer: a "RegionRestartMinutes"/"RegionRestartSeconds" notification
+     * starts or updates the countdown, and "/Region restart cancelled." ends it.
+     * Returns true when the alert was a restart notice.
+     */
+    private handleRegionRestartAlert(alertMessage: string, alertInfo: AlertInfoBlock[] | undefined): boolean
+    {
+        const notice = parseRegionRestartAlert(alertMessage, alertInfo);
+        if (notice === undefined)
+        {
+            return false;
+        }
+        const event = new RegionRestartEvent();
+        event.regionName = notice.regionName ?? this.agent.currentRegion?.regionName ?? '';
+        event.cancelled = notice.cancelled;
+        event.secondsRemaining = notice.secondsRemaining;
+        event.restartAt = notice.cancelled ? undefined : new Date(Date.now() + notice.secondsRemaining * 1000);
+        event.source = notice.source;
+        event.message = alertMessage;
+        this.clientEvents.onRegionRestart.next(event);
+        return true;
     }
 
     private async groupChatExpired(groupID: UUID): Promise<void>

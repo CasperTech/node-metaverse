@@ -13,6 +13,7 @@ import { Utils } from './Utils';
 import type { ClientEvents } from './ClientEvents';
 import type { KillObjectMessage } from './messages/KillObject';
 import type { IObjectStore } from './interfaces/IObjectStore';
+import type { IObjectCacheRegion } from './interfaces/IObjectCache';
 import { NameValue } from './NameValue';
 import { GameObject } from './public/GameObject';
 import type { RBush3D } from 'rbush-3d/dist';
@@ -33,6 +34,8 @@ import { NewObjectEvent } from '../events/NewObjectEvent';
 import { ObjectUpdatedEvent } from '../events/ObjectUpdatedEvent';
 import { CompressedFlags } from '../enums/CompressedFlags';
 import { Vector3 } from './Vector3';
+import { Vector4 } from './Vector4';
+import { TextureEntry } from './TextureEntry';
 import type { ObjectPhysicsDataEvent } from '../events/ObjectPhysicsDataEvent';
 import { ObjectResolvedEvent } from '../events/ObjectResolvedEvent';
 import { Avatar } from './public/Avatar';
@@ -61,6 +64,8 @@ export class ObjectStoreLite implements IObjectStore
     protected requestedObjects = new Set<number>();
     protected deadObjects: number[] = [];
     protected persist = false;
+    /** The region's object cache, when the bot has one (Bot.objectCache). */
+    protected objectCache?: IObjectCacheRegion;
     protected cachedMaterialOverrides = new Map<number, Map<number, LLGLTFMaterialOverride>>();
     protected pendingObjectProperties = new Map<string, {
         ObjectID: UUID;
@@ -127,134 +132,7 @@ export class ObjectStoreLite implements IObjectStore
                     const genMsg = packet.message as GenericStreamingMessageMessage;
                     if (genMsg.MethodData.Method === 0x4175)
                     {
-                        // LLSD Notation format
-                        const result = LLSD.parseNotation(genMsg.DataBlock.Data.toString('utf-8'));
-                        if (result instanceof LLSDMap)
-                        {
-                            const localID = result.get('id');
-                            if (!(localID instanceof LLSDInteger))
-                            {
-                                return;
-                            }
-                            const tes = result.get('te');
-                            const ods = result.get('od');
-
-                            const overrides = new Map<number, LLGLTFMaterialOverride>();
-
-                            if (Array.isArray(tes) && Array.isArray(ods) && tes.length === ods.length)
-                            {
-                                for (let x = 0; x < tes.length; x++)
-                                {
-                                    const te = tes[x];
-                                    if (!(te instanceof LLSDInteger))
-                                    {
-                                        continue;
-                                    }
-
-                                    const params = ods[x];
-                                    if (!(params instanceof LLSDMap))
-                                    {
-                                        continue;
-                                    }
-
-                                    const textureIDs = params.get('tex') as (UUID | null)[] | undefined;
-                                    const baseColor = params.get('bc') as [LLSDReal, LLSDReal, LLSDReal, LLSDReal] | undefined;
-                                    const emissiveColor = params.get('ec') as LLSDReal | undefined;
-                                    const metallicFactor = params.get('mf') as LLSDReal | undefined;
-                                    const roughnessFactor = params.get('rf') as LLSDReal | undefined;
-                                    const alphaMode = params.get('am') as LLSDInteger | undefined;
-                                    const alphaCutoff = params.get('ac') as LLSDReal | undefined;
-                                    const doubleSided = params.get('ds') as boolean | undefined;
-                                    const textureTransforms = params.get('ti') as (LLSDMap &{
-                                        o: LLSDReal[]
-                                        s: LLSDReal[],
-                                        r: LLSDReal
-                                    })[] | undefined;
-
-                                    const override = new LLGLTFMaterialOverride();
-                                    overrides.set(te.valueOf(), override);
-
-                                    if (textureIDs !== undefined && Array.isArray(textureIDs))
-                                    {
-                                        override.textures = [];
-                                        for (const tex of textureIDs)
-                                        {
-                                            if (tex instanceof UUID)
-                                            {
-                                                override.textures.push(tex.toString());
-                                            }
-                                            else
-                                            {
-                                                override.textures.push(null);
-                                            }
-                                        }
-                                    }
-
-                                    if (baseColor !== undefined && Array.isArray(baseColor) && baseColor.length === 4)
-                                    {
-                                        override.baseColor = LLSDArray.toNumberArray(baseColor);
-                                    }
-
-                                    if (emissiveColor !== undefined && Array.isArray(emissiveColor) && emissiveColor.length === 3)
-                                    {
-                                        override.emissiveFactor = LLSDArray.toNumberArray(emissiveColor);
-                                    }
-
-                                    if (metallicFactor !== undefined)
-                                    {
-                                        override.metallicFactor = metallicFactor.valueOf();
-                                    }
-
-                                    if (roughnessFactor !== undefined)
-                                    {
-                                        override.roughnessFactor = roughnessFactor.valueOf();
-                                    }
-
-                                    if (alphaMode !== undefined)
-                                    {
-                                        override.alphaMode = alphaMode.valueOf();
-                                    }
-
-                                    if (alphaCutoff !== undefined)
-                                    {
-                                        override.alphaCutoff = alphaCutoff.valueOf();
-                                    }
-
-                                    if (doubleSided !== undefined)
-                                    {
-                                        override.doubleSided = doubleSided;
-                                    }
-
-                                    if (textureTransforms !== undefined && Array.isArray(textureTransforms))
-                                    {
-                                        override.textureTransforms = [];
-                                        for (const transform of textureTransforms)
-                                        {
-                                            const o = transform?.get('o') as LLSDReal[] | undefined;
-                                            const s = transform?.get('s') as LLSDReal[] | undefined;
-                                            const r = transform?.get('r') as LLSDReal | undefined;
-                                            const tObj = {
-                                                offset: o !== undefined ? LLSDArray.toNumberArray(o) : undefined,
-                                                scale: s !== undefined ? LLSDArray.toNumberArray(s) : undefined,
-                                                rotation: r !== undefined ? r.valueOf() : undefined
-                                            }
-                                            override.textureTransforms.push(tObj);
-                                        }
-                                    }
-
-                                }
-                                const obj = this.objects.get(localID.valueOf());
-                                const textureEntry = obj?.TextureEntry;
-                                if (textureEntry)
-                                {
-                                    textureEntry.gltfMaterialOverrides = overrides;
-                                }
-                                else
-                                {
-                                    this.cachedMaterialOverrides.set(localID.valueOf(), overrides);
-                                }
-                            }
-                        }
+                        this.materialOverrides(genMsg.DataBlock.Data.toString('utf-8'));
                     }
                     break;
                 }
@@ -324,7 +202,7 @@ export class ObjectStoreLite implements IObjectStore
             }
         });
 
-        if (!(this.options & BotOptionFlags.LiteObjectStore))
+        if (!(this.options & BotOptionFlags.LiteObjectStore) && !(this.options & BotOptionFlags.NoSelectCreateSelected))
         {
             this.selectedChecker = setInterval(() =>
             {
@@ -381,6 +259,12 @@ export class ObjectStoreLite implements IObjectStore
                 }
             }, 1000)
         }
+    }
+
+    /** Use this region's object cache: probes are answered from it, and full updates stored in it. */
+    public setObjectCache(cache: IObjectCacheRegion | undefined): void
+    {
+        this.objectCache = cache;
     }
 
     public setPersist(persist: boolean): void
@@ -828,17 +712,20 @@ export class ObjectStoreLite implements IObjectStore
         });
         this.circuit.sendMessage(rmo, PacketFlags.Reliable);
 
-        const selectObject = new ObjectSelectMessage();
-        selectObject.AgentData = {
-            AgentID: this.agent.agentID,
-            SessionID: this.circuit.sessionID
-        };
-        selectObject.ObjectData = [
-                {
-                    'ObjectLocalID': localID
-                }
-            ];
-        this.circuit.sendMessage(selectObject, PacketFlags.Reliable);
+        if (!(this.options & BotOptionFlags.NoSelectMissingObjects))
+        {
+            const selectObject = new ObjectSelectMessage();
+            selectObject.AgentData = {
+                AgentID: this.agent.agentID,
+                SessionID: this.circuit.sessionID
+            };
+            selectObject.ObjectData = [
+                    {
+                        'ObjectLocalID': localID
+                    }
+                ];
+            this.circuit.sendMessage(selectObject, PacketFlags.Reliable);
+        }
 
         try
         {
@@ -858,6 +745,12 @@ export class ObjectStoreLite implements IObjectStore
         catch (_error: unknown)
         {
             this.requestedObjects.delete(localID);
+            if (this.objects.has(localID))
+            {
+                // It arrived another way (ObjectUpdateCompressed, or the cache) while we
+                // were only listening for a full ObjectUpdate: nothing is missing.
+                return;
+            }
             if (attempt < 5)
             {
                 await this.requestMissingObject(localID, ++attempt);
@@ -874,7 +767,8 @@ export class ObjectStoreLite implements IObjectStore
         }
         finally
         {
-            if (this.circuit)
+            // (Never selected with NoSelectMissingObjects.)
+            if (this.circuit && !(this.options & BotOptionFlags.NoSelectMissingObjects))
             {
                 const deselectObject = new ObjectDeselectMessage();
                 deselectObject.AgentData = {
@@ -1096,7 +990,7 @@ export class ObjectStoreLite implements IObjectStore
                             invItemID = new UUID(attach.value);
                         }
 
-                        this.agent.currentRegion.clientCommands.region.resolveObject(obj, {}).then(() =>
+                        const addToAvatar = (): void =>
                         {
                             try
                             {
@@ -1114,10 +1008,18 @@ export class ObjectStoreLite implements IObjectStore
                             {
                                 console.error(err);
                             }
-                        }).catch(() =>
+                        };
+                        if (this.options & BotOptionFlags.NoResolveAttachments)
                         {
-                            console.error('Failed to resolve new avatar attachment');
-                        });
+                            addToAvatar();
+                        }
+                        else
+                        {
+                            this.agent.currentRegion.clientCommands.region.resolveObject(obj, {}).then(addToAvatar).catch(() =>
+                            {
+                                console.error('Failed to resolve new avatar attachment');
+                            });
+                        }
 
                     }
                 }
@@ -1347,9 +1249,245 @@ export class ObjectStoreLite implements IObjectStore
         return (((state & mask) >>> 4) | ((state & ~mask) << 4)) >>> 0;
     }
 
-    protected objectUpdateTerse(_objectUpdateTerse: ImprovedTerseObjectUpdateMessage): void
+    /**
+     * Whether terse updates are applied to stored objects. The full store applies them by
+     * default; the lite store, and either store with StoreMyAttachmentsOnly, only with
+     * BotOptionFlags.TerseUpdates. NoTerseUpdates turns them off everywhere.
+     */
+    protected terseUpdatesEnabled(): boolean
     {
-        // Not implemented
+        if (this.options & BotOptionFlags.NoTerseUpdates)
+        {
+            return false;
+        }
+        if (this.options & BotOptionFlags.TerseUpdates)
+        {
+            return true;
+        }
+        return this.fullStore && !(this.options & BotOptionFlags.StoreMyAttachmentsOnly);
+    }
+
+    protected objectUpdateTerse(objectUpdateTerse: ImprovedTerseObjectUpdateMessage): void
+    {
+        // The sim's time dilation rides in every terse packet's header: report it whatever the
+        // options, since it's free and tells how busy the sim is.
+        const dilation = objectUpdateTerse.RegionData.TimeDilation / 65535.0;
+        this.clientEvents.onRegionTimeDilation.next(dilation);
+
+        if (!this.terseUpdatesEnabled())
+        {
+            return;
+        }
+        // StoreMyAttachmentsOnly keeps avatars and our attachments only: an object it doesn't
+        // know about is one it dropped, so it isn't asked for again.
+        const requestUnknown = !(this.options & BotOptionFlags.StoreMyAttachmentsOnly);
+
+        for (const objectData of objectUpdateTerse.ObjectData)
+        {
+            let pos = 0;
+            const localID = objectData.Data.readUInt32LE(pos);
+            pos = pos + 4;
+            const o = this.objects.get(localID);
+            if (!o)
+            {
+                if (requestUnknown)
+                {
+                    // We don't know about this object, so request it
+                    void this.requestMissingObject(localID);
+                }
+                continue;
+            }
+            o.State = objectData.Data.readUInt8(pos++);
+            const avatar: boolean = (objectData.Data.readUInt8(pos++) !== 0);
+            if (avatar)
+            {
+                o.CollisionPlane = new Vector4(objectData.Data, pos);
+                pos += 16;
+            }
+            o.Position = new Vector3(objectData.Data, pos);
+            pos += 12;
+            o.Velocity = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -128.0, 128.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -128.0, 128.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -128.0, 128.0)
+            ]);
+            pos += 6;
+            o.Acceleration = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -64.0, 64.0)
+            ]);
+            pos += 6;
+            o.Rotation = new Quaternion([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -1.0, 1.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 6), -1.0, 1.0)
+            ]);
+            pos += 8;
+            o.AngularVelocity = new Vector3([
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 2), -64.0, 64.0),
+                Utils.UInt16ToFloat(objectData.Data.readUInt16LE(pos + 4), -64.0, 64.0)
+            ]);
+            pos += 6;
+
+            if (objectData.TextureEntry.length > 0)
+            {
+                // No idea why the first four bytes are skipped here.
+                if (o.TextureEntry?.gltfMaterialOverrides && !this.cachedMaterialOverrides.has(o.ID))
+                {
+                    this.cachedMaterialOverrides.set(o.ID, o.TextureEntry.gltfMaterialOverrides);
+                }
+                o.TextureEntry = TextureEntry.from(objectData.TextureEntry.subarray(4));
+                const override = this.cachedMaterialOverrides.get(o.ID);
+                if (override)
+                {
+                    o.TextureEntry.gltfMaterialOverrides = override;
+                    this.cachedMaterialOverrides.delete(o.ID);
+                }
+                o.onTextureUpdate.next();
+            }
+            // No-op in the lite store, which has no rtree.
+            this.insertIntoRtree(o);
+            this.notifyTerseUpdate(o);
+        }
+    }
+
+    /** A GLTF material override message (LLSD notation); fromCache when replayed from the object cache. */
+    protected materialOverrides(notation: string, fromCache = false): void
+    {
+        const result = LLSD.parseNotation(notation);
+        if (result instanceof LLSDMap)
+        {
+            const localID = result.get('id');
+            if (!(localID instanceof LLSDInteger))
+            {
+                return;
+            }
+            if (!fromCache)
+            {
+                this.objectCache?.storeMaterialOverrides(localID.valueOf(), notation);
+            }
+            const tes = result.get('te');
+            const ods = result.get('od');
+
+            const overrides = new Map<number, LLGLTFMaterialOverride>();
+
+            if (Array.isArray(tes) && Array.isArray(ods) && tes.length === ods.length)
+            {
+                for (let x = 0; x < tes.length; x++)
+                {
+                    const te = tes[x];
+                    if (!(te instanceof LLSDInteger))
+                    {
+                        continue;
+                    }
+
+                    const params = ods[x];
+                    if (!(params instanceof LLSDMap))
+                    {
+                        continue;
+                    }
+
+                    const textureIDs = params.get('tex') as (UUID | null)[] | undefined;
+                    const baseColor = params.get('bc') as [LLSDReal, LLSDReal, LLSDReal, LLSDReal] | undefined;
+                    const emissiveColor = params.get('ec') as LLSDReal | undefined;
+                    const metallicFactor = params.get('mf') as LLSDReal | undefined;
+                    const roughnessFactor = params.get('rf') as LLSDReal | undefined;
+                    const alphaMode = params.get('am') as LLSDInteger | undefined;
+                    const alphaCutoff = params.get('ac') as LLSDReal | undefined;
+                    const doubleSided = params.get('ds') as boolean | undefined;
+                    const textureTransforms = params.get('ti') as (LLSDMap &{
+                        o: LLSDReal[]
+                        s: LLSDReal[],
+                        r: LLSDReal
+                    })[] | undefined;
+
+                    const override = new LLGLTFMaterialOverride();
+                    overrides.set(te.valueOf(), override);
+
+                    if (textureIDs !== undefined && Array.isArray(textureIDs))
+                    {
+                        override.textures = [];
+                        for (const tex of textureIDs)
+                        {
+                            if (tex instanceof UUID)
+                            {
+                                override.textures.push(tex.toString());
+                            }
+                            else
+                            {
+                                override.textures.push(null);
+                            }
+                        }
+                    }
+
+                    if (baseColor !== undefined && Array.isArray(baseColor) && baseColor.length === 4)
+                    {
+                        override.baseColor = LLSDArray.toNumberArray(baseColor);
+                    }
+
+                    if (emissiveColor !== undefined && Array.isArray(emissiveColor) && emissiveColor.length === 3)
+                    {
+                        override.emissiveFactor = LLSDArray.toNumberArray(emissiveColor);
+                    }
+
+                    if (metallicFactor !== undefined)
+                    {
+                        override.metallicFactor = metallicFactor.valueOf();
+                    }
+
+                    if (roughnessFactor !== undefined)
+                    {
+                        override.roughnessFactor = roughnessFactor.valueOf();
+                    }
+
+                    if (alphaMode !== undefined)
+                    {
+                        override.alphaMode = alphaMode.valueOf();
+                    }
+
+                    if (alphaCutoff !== undefined)
+                    {
+                        override.alphaCutoff = alphaCutoff.valueOf();
+                    }
+
+                    if (doubleSided !== undefined)
+                    {
+                        override.doubleSided = doubleSided;
+                    }
+
+                    if (textureTransforms !== undefined && Array.isArray(textureTransforms))
+                    {
+                        override.textureTransforms = [];
+                        for (const transform of textureTransforms)
+                        {
+                            const o = transform?.get('o') as LLSDReal[] | undefined;
+                            const s = transform?.get('s') as LLSDReal[] | undefined;
+                            const r = transform?.get('r') as LLSDReal | undefined;
+                            const tObj = {
+                                offset: o !== undefined ? LLSDArray.toNumberArray(o) : undefined,
+                                scale: s !== undefined ? LLSDArray.toNumberArray(s) : undefined,
+                                rotation: r !== undefined ? r.valueOf() : undefined
+                            }
+                            override.textureTransforms.push(tObj);
+                        }
+                    }
+
+                }
+                const obj = this.objects.get(localID.valueOf());
+                const textureEntry = obj?.TextureEntry;
+                if (textureEntry)
+                {
+                    textureEntry.gltfMaterialOverrides = overrides;
+                }
+                else
+                {
+                    this.cachedMaterialOverrides.set(localID.valueOf(), overrides);
+                }
+            }
+        }
     }
 
     protected killObject(killObj: KillObjectMessage): void
@@ -1357,10 +1495,24 @@ export class ObjectStoreLite implements IObjectStore
         for (const obj of killObj.ObjectData)
         {
             const objectID = obj.ID;
+            if (this.objectCache)
+            {
+                this.forgetCached(objectID);
+            }
             if (this.objects.has(objectID))
             {
                 this.deleteObject(objectID);
             }
+        }
+    }
+
+    /** Removes a killed object and its children from the object cache. */
+    protected forgetCached(objectID: number): void
+    {
+        this.objectCache?.remove(objectID);
+        for (const child of this.objectsByParent.get(objectID) ?? [])
+        {
+            this.forgetCached(child);
         }
     }
 

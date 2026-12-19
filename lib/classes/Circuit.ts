@@ -22,6 +22,11 @@ import { Utils } from './Utils';
 
 import type * as Long from 'long';
 
+/** Longest an ack waits for others to share its PacketAck (ms). */
+const ACK_FLUSH_MS = 50;
+/** Most acks in one PacketAck (its block count is one byte). */
+const ACKS_PER_MESSAGE = 255;
+
 export class Circuit
 {
     public secureSessionID: UUID;
@@ -42,6 +47,16 @@ export class Circuit
 
     private readonly receivedPackets = new Map<number, NodeJS.Timeout>();
     private active = false;
+
+    /** Packets received from the sim (duplicates not counted), and the sequence numbers seen. */
+    private packetsIn = 0;
+    /** Messages sent, by name: [messages, ObjectData blocks]; read and cleared by takeSentCounts. */
+    private sentCounts = new Map<string, [number, number]>();
+    private firstSequence = -1;
+    private lastSequence = -1;
+    /** Sequence numbers to ack in the next PacketAck (sendAck, flushAcks), as the viewer batches them. */
+    private readonly pendingAcks = new Set<number>();
+    private ackFlush: NodeJS.Timeout | null = null;
 
     private readonly onPacketReceived: Subject<Packet>;
     private readonly onAckReceived: Subject<number>;
@@ -72,6 +87,14 @@ export class Circuit
         {
             throw new Error('Attempting to send a message on a closed circuit');
         }
+        const counted = this.sentCounts.get(message.name) ?? [0, 0];
+        counted[0]++;
+        const blocks = (message as unknown as { ObjectData?: unknown }).ObjectData;
+        if (Array.isArray(blocks))
+        {
+            counted[1] += blocks.length;
+        }
+        this.sentCounts.set(message.name, counted);
         const packet: Packet = new Packet();
         packet.message = message;
         packet.sequenceNumber = this.sequenceNumber++;
@@ -313,7 +336,10 @@ export class Circuit
         {
             this.client.close();
         }
-        this.client = dgram.createSocket('udp4');
+        // As the viewer (llmessage/net.cpp): a large receive buffer, so a burst of object
+        // updates isn't dropped by the OS while the event loop is busy. The OS default
+        // (64 KB or less on Windows) loses packets when many avatars arrive at once.
+        this.client = dgram.createSocket({ type: 'udp4', recvBufferSize: 800000, sendBufferSize: 200000 });
 
         this.client.on('message', (message, remote) =>
         {
@@ -326,8 +352,42 @@ export class Circuit
         this.active = true;
     }
 
+    /**
+     * Packets received from the sim and an estimate of those lost: the sim numbers its
+     * packets in order, so every number between the first and last seen that never
+     * arrived was lost (sent unreliably, never resent). Also the socket's buffer sizes.
+     */
+    public packetStats(): { received: number, lost: number, recvBuffer?: number }
+    {
+        const span = this.lastSequence < 0 ? 0 : this.lastSequence - this.firstSequence + 1;
+        let recvBuffer: number | undefined = undefined;
+        try
+        {
+            recvBuffer = this.client?.getRecvBufferSize();
+        }
+        catch
+        {
+            // Not bound yet
+        }
+        return { received: this.packetsIn, lost: Math.max(0, span - this.packetsIn), recvBuffer };
+    }
+
+    /** Messages sent since the last call, by name: [messages, ObjectData blocks]. */
+    public takeSentCounts(): Map<string, [number, number]>
+    {
+        const counts = this.sentCounts;
+        this.sentCounts = new Map();
+        return counts;
+    }
+
     public shutdown(): void
     {
+        if (this.ackFlush !== null)
+        {
+            clearTimeout(this.ackFlush);
+            this.ackFlush = null;
+        }
+        this.pendingAcks.clear();
         for (const seqKey of this.awaitingAck.keys())
         {
             const ack = this.awaitingAck.get(seqKey);
@@ -551,13 +611,40 @@ export class Circuit
 
     private sendAck(sequenceNumber: number): void
     {
-        const msg: PacketAckMessage = new PacketAckMessage();
-        msg.Packets = [
-            {
-                ID: sequenceNumber
-            }
-        ];
-        this.sendMessage(msg, 0 as PacketFlags);
+        // Collected and sent together shortly after (flushAcks): one message for each
+        // reliable packet was thousands a minute.
+        this.pendingAcks.add(sequenceNumber);
+        if (this.pendingAcks.size >= ACKS_PER_MESSAGE)
+        {
+            this.flushAcks();
+            return;
+        }
+        this.ackFlush ??= setTimeout(() =>
+        {
+            this.flushAcks();
+        }, ACK_FLUSH_MS);
+    }
+
+    /** The pending acks, at most ACKS_PER_MESSAGE a PacketAck. */
+    private flushAcks(): void
+    {
+        if (this.ackFlush !== null)
+        {
+            clearTimeout(this.ackFlush);
+            this.ackFlush = null;
+        }
+        const ids = [...this.pendingAcks];
+        this.pendingAcks.clear();
+        if (this.client === null)
+        {
+            return;
+        }
+        for (let i = 0; i < ids.length; i += ACKS_PER_MESSAGE)
+        {
+            const msg: PacketAckMessage = new PacketAckMessage();
+            msg.Packets = ids.slice(i, i + ACKS_PER_MESSAGE).map((ID) => ({ ID }));
+            this.sendMessage(msg, 0 as PacketFlags);
+        }
     }
 
     private expireReceivedPacket(sequenceNumber: number): void
@@ -588,6 +675,15 @@ export class Circuit
             return;
         }
         this.receivedPackets.set(packet.sequenceNumber, setTimeout(this.expireReceivedPacket.bind(this, packet.sequenceNumber), 10000));
+        this.packetsIn++;
+        if (this.firstSequence < 0 || packet.sequenceNumber < this.firstSequence)
+        {
+            this.firstSequence = packet.sequenceNumber;
+        }
+        if (packet.sequenceNumber > this.lastSequence)
+        {
+            this.lastSequence = packet.sequenceNumber;
+        }
 
         // console.log('<--- ' + packet.message.name);
 

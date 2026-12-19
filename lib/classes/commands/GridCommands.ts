@@ -29,6 +29,10 @@ import { TransactionFlags } from '../../enums/TransactionFlags';
 import type { MoneyBalanceReplyMessage } from '../messages/MoneyBalanceReply';
 import { MoneyBalanceRequestMessage } from '../messages/MoneyBalanceRequest';
 import type { GameObject } from '../public/GameObject';
+import type { Observable } from 'rxjs';
+import type { RegionStatusEvent } from '../../events/RegionStatusEvent';
+import { classifyMapBlock, watchRegionStatus, waitForRegionRestart } from '../RegionStatusWatcher';
+import type { RegionRestartResult, RegionStatusResult } from '../RegionStatusWatcher';
 
 export class GridCommands extends CommandsBase
 {
@@ -84,6 +88,68 @@ export class GridCommands extends CommandsBase
             }
         }
         throw new Error('Region not found');
+    }
+
+    /**
+     * Asks the grid for a region's status by name, the way Firestorm's region tracker does
+     * (a MapNameRequest, then the Access code in MapBlockReply: 254 means down).
+     * Works for any region, not only the one the bot is in. Never throws: no answer gives RegionStatus.Unknown.
+     */
+    public async getRegionStatus(regionName: string, timeoutMs = 10000): Promise<RegionStatusResult>
+    {
+        const {circuit} = this.currentRegion;
+        const wanted = regionName.trim().toLowerCase();
+        const msg: MapNameRequestMessage = new MapNameRequestMessage();
+        msg.AgentData = {
+            AgentID: this.agent.agentID,
+            SessionID: circuit.sessionID,
+            Flags: GridLayerType.Objects,
+            EstateID: 0,
+            Godlike: false
+        };
+        msg.NameData = {
+            Name: Utils.StringToBuffer(regionName)
+        };
+        try
+        {
+            circuit.sendMessage(msg, PacketFlags.Reliable);
+            const responseMsg: MapBlockReplyMessage = await circuit.waitForMessage<MapBlockReplyMessage>(Message.MapBlockReply, timeoutMs, (filterMsg: MapBlockReplyMessage): FilterResponse =>
+            {
+                for (const region of filterMsg.Data)
+                {
+                    if (Utils.BufferToStringSimple(region.Name).trim().toLowerCase() === wanted)
+                    {
+                        return FilterResponse.Finish;
+                    }
+                }
+                return FilterResponse.NoMatch;
+            });
+            const block = responseMsg.Data.find((region) => Utils.BufferToStringSimple(region.Name).trim().toLowerCase() === wanted);
+            return classifyMapBlock(block);
+        }
+        catch (_e: unknown)
+        {
+            return classifyMapBlock(undefined);
+        }
+    }
+
+    /**
+     * Polls a region's status and emits on the first check and on every change
+     * (online, offline, not_found, unknown). Firestorm's tracker polls every 60 seconds;
+     * the default here is 15 seconds so a restart is not missed. Unsubscribe to stop.
+     */
+    public watchRegionStatus(regionName: string, intervalMs = 15000): Observable<RegionStatusEvent>
+    {
+        return watchRegionStatus(async(name: string) => this.getRegionStatus(name), regionName, intervalMs);
+    }
+
+    /**
+     * Resolves when the region has been seen going down and then coming back online.
+     * The bot must be connected to a different region, since it is disconnected from a region that restarts.
+     */
+    public async waitForRegionRestart(regionName: string, intervalMs = 15000, timeoutMs = 30 * 60 * 1000): Promise<RegionRestartResult>
+    {
+        return waitForRegionRestart(async(name: string) => this.getRegionStatus(name), regionName, intervalMs, timeoutMs);
     }
 
     public async getRegionMapInfo(gridX: number, gridY: number): Promise<MapInfoReplyEvent>

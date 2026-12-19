@@ -30,6 +30,7 @@ import type { BulkUpdateInventoryEvent } from '../events/BulkUpdateInventoryEven
 import type { InventoryResponseEvent } from '../events/InventoryResponseEvent';
 import type { LandStatsEvent } from '../events/LandStatsEvent';
 import type { SimStatsEvent } from '../events/SimStatsEvent';
+import type { RegionRestartEvent } from '../events/RegionRestartEvent';
 import type { BalanceUpdatedEvent } from '../events/BalanceUpdatedEvent';
 import { TimeoutError } from './TimeoutError';
 import { FilterResponse } from '../enums/FilterResponse';
@@ -71,6 +72,7 @@ export class ClientEvents
     public onBulkUpdateInventoryEvent: Subject<BulkUpdateInventoryEvent> = new Subject<BulkUpdateInventoryEvent>();
     public onLandStatReplyEvent: Subject<LandStatsEvent> = new Subject<LandStatsEvent>();
     public onSimStats: Subject<SimStatsEvent> = new Subject<SimStatsEvent>();
+    public onRegionRestart: Subject<RegionRestartEvent> = new Subject<RegionRestartEvent>();
     public onBalanceUpdated: Subject<BalanceUpdatedEvent> = new Subject<BalanceUpdatedEvent>();
     public onScriptRunningReply = new Subject<{
         ItemID: UUID,

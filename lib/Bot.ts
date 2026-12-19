@@ -31,6 +31,8 @@ import { Vector3 } from './classes/Vector3';
 import type { RegionHandshakeMessage } from './classes/messages/RegionHandshake';
 import type { AgentMovementCompleteMessage } from './classes/messages/AgentMovementComplete';
 import type { Subscription } from 'rxjs';
+import type { IObjectCache } from './classes/interfaces/IObjectCache';
+import type { IThrottleShares } from './classes/interfaces/IThrottleShares';
 
 export class Bot
 {
@@ -50,6 +52,18 @@ export class Bot
         resolve:  (value: (void | PromiseLike<void>)) => void
     }>();
     private stay = false;
+
+    /**
+     * An object cache (like the viewer's): when set, cache probes from the sim are
+     * answered from it and only missing or changed objects are requested.
+     */
+    public objectCache?: IObjectCache;
+
+    /** The bandwidth asked of each sim, in bits per second (AgentThrottle). */
+    public bandwidth = 1536000;
+
+    /** How `bandwidth` is split between the sim's channels (DEFAULT_THROTTLE_SHARES when not set). */
+    public bandwidthShares?: IThrottleShares;
 
     private _agent?: Agent;
     private _currentRegion?: Region;
@@ -221,14 +235,26 @@ export class Bot
             AgentID: this.agent.agentID,
             SessionID: circuit.sessionID
         };
-        circuit.sendMessage(msg, PacketFlags.Reliable);
-        await circuit.waitForMessage<LogoutReplyMessage>(Message.LogoutReply, 5000);
+        // Close down locally whether or not the simulator answers: without this, a
+        // LogoutReply that didn't come (a busy simulator or a lost packet) threw
+        // here and skipped the shutdown below, leaving the circuit and the event
+        // queue running (reconnecting every 5 s). The simulator times the agent out.
+        let replied = true;
+        try
+        {
+            circuit.sendMessage(msg, PacketFlags.Reliable);
+            await circuit.waitForMessage<LogoutReplyMessage>(Message.LogoutReply, 5000);
+        }
+        catch (_error: unknown)
+        {
+            replied = false;
+        }
         this.stayRegion = '';
         this.stayPosition = new Vector3();
         this.closeCircuit();
         this.agent.shutdown();
         delete this._agent;
-        this.disconnected(true, 'Logout completed');
+        this.disconnected(true, replied ? 'Logout completed' : 'Logged out (no reply from the simulator)');
     }
 
     public agentID(): UUID
@@ -269,10 +295,12 @@ export class Bot
 
         let agentPosition: Vector3 | null = null;
         let regionName: string | null = null;
+        const arrivedAt: { position?: Vector3 } = {};
 
-        circuit.waitForMessage<AgentMovementCompleteMessage>(Message.AgentMovementComplete, 60000).then((agentMovementMsg: AgentMovementCompleteMessage) =>
+        const moved = circuit.waitForMessage<AgentMovementCompleteMessage>(Message.AgentMovementComplete, 60000).then((agentMovementMsg: AgentMovementCompleteMessage) =>
         {
             agentPosition = agentMovementMsg.Data.Position;
+            arrivedAt.position = agentMovementMsg.Data.Position;
             if (regionName !== null)
             {
                 if (this.stayRegion === '' || requested)
@@ -292,12 +320,58 @@ export class Bot
             AgentID: this.agent.agentID,
             SessionID: circuit.sessionID
         };
+        let flags = RegionProtocolFlags.SelfAppearanceSupport | RegionProtocolFlags.AgentAppearanceService;
+        if (this.objectCache)
+        {
+            let cache;
+            try
+            {
+                cache = await this.objectCache.openRegion(
+                    handshakeMessage.RegionInfo2.RegionID,
+                    handshakeMessage.RegionInfo.CacheID,
+                    Utils.BufferToStringSimple(handshakeMessage.RegionInfo.SimName)
+                );
+            }
+            catch (e: unknown)
+            {
+                console.error('Object cache: could not open the region', e);
+            }
+            this.currentRegion.objects.setObjectCache(cache);
+            if (cache?.size === 0)
+            {
+                // Nothing cached: the sim sends full updates instead of cache probes.
+                flags |= RegionProtocolFlags.ObjectCacheEmpty;
+            }
+        }
         handshakeReply.RegionInfo = {
-            Flags: RegionProtocolFlags.SelfAppearanceSupport | RegionProtocolFlags.AgentAppearanceService
+            Flags: flags
         };
+
+        // Before the handshake reply, which starts the sim sending the region: the throttle
+        // (so the first flood comes at the bandwidth asked), and an AgentUpdate
+        // with our position and draw distance. Otherwise the sim builds its first interest
+        // list from a default camera (Far 1 m, somewhere else), and child prims of linksets
+        // can go missing for good (BUG-233107: sending the AgentUpdate first, before the
+        // reply, stopped it).
+        // Sent at once; its ack isn't waited for, in case the sim holds it until the reply.
+        this._clientCommands?.network.setBandwidth(this.bandwidth, this.bandwidthShares).catch((e: unknown) =>
+        {
+            console.error('AgentThrottle not acknowledged', e);
+        });
+        // Set Agent.cameraFar (the draw distance) before connecting. AgentMovementComplete
+        // normally comes with the handshake; not waited for long if it doesn't.
+        await Promise.race([moved, new Promise((resolve) => setTimeout(resolve, 2000))]);
+        if (arrivedAt.position !== undefined)
+        {
+            this.agent.cameraCenter = arrivedAt.position;
+        }
+        this.agent.sendAgentUpdate();
+
         await circuit.waitForAck(circuit.sendMessage(handshakeReply, PacketFlags.Reliable), 10000);
 
-        this.currentRegion.handshake(handshakeMessage).then(() =>
+        // Region.handshake needs two more round trips (RegionInfo, MapBlockReply) before the
+        // region's handle and details are set: awaited below, before connectToSim returns.
+        const arrived = this.currentRegion.handshake(handshakeMessage).then(() =>
         {
             regionName = this.currentRegion.regionName;
             console.log('Arrived in region: ' + regionName);
@@ -314,11 +388,6 @@ export class Bot
             console.error(error);
         });
 
-        if (this._clientCommands)
-        {
-            await this._clientCommands.network.setBandwidth(1536000);
-        }
-
         const agentRequest = new AgentDataUpdateRequestMessage();
         agentRequest.AgentData = {
             AgentID: this.agent.agentID,
@@ -326,6 +395,7 @@ export class Bot
         };
         circuit.sendMessage(agentRequest, PacketFlags.Reliable);
         await this.agent.setInitialAppearance();
+        await arrived;
         this.agent.circuitActive();
 
         this.lastSuccessfulPing = new Date().getTime();

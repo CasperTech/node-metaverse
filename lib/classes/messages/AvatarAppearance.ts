@@ -30,10 +30,16 @@ export class AvatarAppearanceMessage implements MessageBase
     AppearanceHover: {
         HoverHeight: Vector3;
     }[];
+    // Sent by newer simulators (the avatar's attachments and their points); absent
+    // from older messages, and then not written either (so they encode unchanged).
+    AttachmentBlock?: {
+        ID: UUID;
+        AttachmentPoint: number;
+    }[];
 
     getSize(): number
     {
-        return (this.ObjectData['TextureEntry'].length + 2) + ((1) * this.VisualParam.length) + ((9) * this.AppearanceData.length) + ((12) * this.AppearanceHover.length) + 20;
+        return (this.ObjectData['TextureEntry'].length + 2) + ((1) * this.VisualParam.length) + ((9) * this.AppearanceData.length) + ((12) * this.AppearanceHover.length) + (this.AttachmentBlock ? ((17) * this.AttachmentBlock.length) + 1 : 0) + 20;
     }
 
     // @ts-ignore
@@ -69,6 +75,17 @@ export class AvatarAppearanceMessage implements MessageBase
         {
             this.AppearanceHover[i]['HoverHeight'].writeToBuffer(buf, pos, false);
             pos += 12;
+        }
+        if (this.AttachmentBlock)
+        {
+            count = this.AttachmentBlock.length;
+            buf.writeUInt8(this.AttachmentBlock.length, pos++);
+            for (let i = 0; i < count; i++)
+            {
+                this.AttachmentBlock[i]['ID'].writeToBuffer(buf, pos);
+                pos += 16;
+                buf.writeUInt8(this.AttachmentBlock[i]['AttachmentPoint'], pos++);
+            }
         }
         return pos - startPos;
     }
@@ -155,6 +172,27 @@ export class AvatarAppearanceMessage implements MessageBase
             newObjAppearanceHover['HoverHeight'] = new Vector3(buf, pos, false);
             pos += 12;
             this.AppearanceHover.push(newObjAppearanceHover);
+        }
+        if (pos >= buf.length)
+        {
+            return pos - startPos;
+        }
+        count = buf.readUInt8(pos++);
+        const attachments: { ID: UUID, AttachmentPoint: number }[] = [];
+        this.AttachmentBlock = attachments;
+        for (let i = 0; i < count; i++)
+        {
+            const newObjAttachmentBlock: {
+                ID: UUID,
+                AttachmentPoint: number
+            } = {
+                ID: UUID.zero(),
+                AttachmentPoint: 0
+            };
+            newObjAttachmentBlock['ID'] = new UUID(buf, pos);
+            pos += 16;
+            newObjAttachmentBlock['AttachmentPoint'] = buf.readUInt8(pos++);
+            attachments.push(newObjAttachmentBlock);
         }
         return pos - startPos;
     }

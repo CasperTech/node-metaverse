@@ -5,6 +5,7 @@ import { Quaternion } from '../Quaternion';
 import type { Subscription } from 'rxjs';
 import { Subject } from 'rxjs';
 import { UUID } from '../UUID';
+import { BotOptionFlags } from '../../enums/BotOptionFlags';
 
 export class Avatar extends AvatarQueryResult
 {
@@ -22,6 +23,11 @@ export class Avatar extends AvatarQueryResult
     private _gameObject?: GameObject;
     private _position: Vector3 = Vector3.getZero();
     private _coarsePosition: Vector3 = Vector3.getZero();
+    /**
+     * Sitting on an object we don't have (always the case with StoreMyAttachmentsOnly): the
+     * avatar's object position is relative to that object, so the coarse position is used.
+     */
+    private _seatUnresolved = false;
 
     private readonly attachments = new Map<string, GameObject>();
 
@@ -62,6 +68,40 @@ export class Avatar extends AvatarQueryResult
         return av;
     }
 
+    /**
+     * The avatar's position and rotation in the region. A seated avatar's object position and
+     * rotation are relative to the prim it sits on, and a child prim's to its root, so they're
+     * combined up the parent chain. Undefined if a parent in the chain isn't known.
+     */
+    public static regionGeometry(obj: GameObject): { position: Vector3, rotation: Quaternion } | undefined
+    {
+        if (obj.Position === undefined || obj.Rotation === undefined)
+        {
+            return undefined;
+        }
+        let position = new Vector3(obj.Position);
+        let rotation = new Quaternion(obj.Rotation);
+        let parentID = obj.ParentID ?? 0;
+        // Avatar -> seat prim -> root prim at most; the limit guards against a parent loop.
+        for (let depth = 0; parentID !== 0; depth++)
+        {
+            if (depth >= 4)
+            {
+                return undefined;
+            }
+            const parent = Avatar.findObject(obj, parentID);
+            if (parent?.Position === undefined || parent.Rotation === undefined)
+            {
+                return undefined;
+            }
+            const parentRotation = new Quaternion(parent.Rotation);
+            position = new Vector3(parent.Position).add(position.multiplyQuaternion(parentRotation));
+            rotation = parentRotation.multiply(rotation);
+            parentID = parent.ParentID ?? 0;
+        }
+        return { position, rotation };
+    }
+
     public set gameObject(obj: GameObject)
     {
         if (this._gameObject !== obj)
@@ -70,6 +110,11 @@ export class Avatar extends AvatarQueryResult
             const objs: GameObject[] = this._gameObject.region.objects.getObjectsByParent(this._gameObject.ID);
             for (const attachment of objs)
             {
+                if (this._gameObject.region.options & BotOptionFlags.NoResolveAttachments)
+                {
+                    this.addAttachment(attachment);
+                    continue;
+                }
                 this._gameObject.region.clientCommands.region.resolveObject(attachment, {}).then(() =>
                 {
                     this.addAttachment(attachment);
@@ -111,7 +156,7 @@ export class Avatar extends AvatarQueryResult
 
     public get position(): Vector3
     {
-        if (this._isVisible)
+        if (this._isVisible && !this._seatUnresolved)
         {
             return new Vector3(this._position);
         }
@@ -130,7 +175,7 @@ export class Avatar extends AvatarQueryResult
     {
         const oldPos = this._coarsePosition;
         this._coarsePosition = pos;
-        if (!this._isVisible)
+        if (!this._isVisible || this._seatUnresolved)
         {
             if (pos.distance(oldPos) > 0.0001)
             {
@@ -152,7 +197,18 @@ export class Avatar extends AvatarQueryResult
         }
         if (obj.Position !== undefined && obj.Rotation !== undefined)
         {
-            this.setGeometry(obj.Position, obj.Rotation);
+            const geometry = Avatar.regionGeometry(obj);
+            if (geometry !== undefined)
+            {
+                this._seatUnresolved = false;
+                this.setGeometry(geometry.position, geometry.rotation);
+            }
+            else
+            {
+                // Seated on an object we don't have: leave the position to the coarse updates
+                // rather than report the offset from the seat as a place in the region.
+                this._seatUnresolved = true;
+            }
         }
         const lnTitle = obj.NameValue.get('Title');
         if (lnTitle !== undefined)
@@ -274,5 +330,17 @@ export class Avatar extends AvatarQueryResult
     public coarseLeftRegion(): void
     {
         this.onLeftRegion.next(this);
+    }
+
+    private static findObject(obj: GameObject, localID: number): GameObject | undefined
+    {
+        try
+        {
+            return obj.region.objects.getObjectByLocalID(localID);
+        }
+        catch (_e: unknown)
+        {
+            return undefined;
+        }
     }
 }
